@@ -108,6 +108,10 @@ gpt-6.1-sol
 gpt-6.1-sol(max)
 gpt-6.1-terra
 gpt-6.1-terra(max)
+gpt-6.2-astra
+gpt-6.2-astra(max)
+gpt-6.2-sol
+gpt-6.2-sol(max)
 gpt-6-luna
 gpt-6-luna(max)
 gpt-5.5
@@ -300,7 +304,7 @@ Thus absence from `service_tiers` is not evidence that Flex is incompatible.
 ### Ultrafast (Pro 500 plan)
 
 `ultrafast` is the top service tier. It is available on the ChatGPT Pro 500
-plan and, at the moment, only for `gpt-6-astra` and `gpt-6.1-sol`. Ultrafast burns plan usage
+plan and, at the moment, only for `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.2-astra` and `gpt-6.2-sol`. Ultrafast burns plan usage
 about 8x faster than standard, and its API-equivalent price is 6x standard
 (Fast is 2x). The dashboard cost estimate uses the 6x price.
 

@@ -897,7 +897,7 @@ func TestAuthorizedClient(t *testing.T) {
 
 func TestModelsAdvertiseContextWindows(t *testing.T) {
 	proxy := &responsesProxy{
-		cfg:      config{models: []string{"gpt-6.1-sol", "gpt-6.1-sol(max)", "gpt-6.1-sol-2026-10-01", "gpt-6.1-terra(high)", "gpt-6-astra(high)", "gpt-6-luna", "gpt-5.5"}},
+		cfg:      config{models: []string{"gpt-6.1-sol", "gpt-6.1-sol(max)", "gpt-6.1-sol-2026-10-01", "gpt-6.1-terra(high)", "gpt-6.2-astra(max)", "gpt-6.2-sol", "gpt-6-astra(high)", "gpt-6-luna", "gpt-5.5"}},
 		requests: newRequestLogStore(10),
 	}
 	w := httptest.NewRecorder()
@@ -908,7 +908,7 @@ func TestModelsAdvertiseContextWindows(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]float64{"gpt-6.1-sol": 500_000, "gpt-6.1-sol(max)": 500_000, "gpt-6.1-sol-2026-10-01": 500_000, "gpt-6.1-terra(high)": 500_000, "gpt-6-astra(high)": 272_000, "gpt-6-luna": 272_000}
+	want := map[string]float64{"gpt-6.1-sol": 500_000, "gpt-6.1-sol(max)": 500_000, "gpt-6.1-sol-2026-10-01": 500_000, "gpt-6.1-terra(high)": 500_000, "gpt-6.2-astra(max)": 500_000, "gpt-6.2-sol": 500_000, "gpt-6-astra(high)": 272_000, "gpt-6-luna": 272_000}
 	for _, entry := range resp.Data {
 		id := entry["id"].(string)
 		window, known := want[id]
@@ -980,7 +980,7 @@ func TestHandlersRequireBearerKey(t *testing.T) {
 }
 
 func TestNormalizeResponsesBodyPreservesGPT6PromptCacheOptions(t *testing.T) {
-	for _, model := range []string{"gpt-6-sol(high)", "gpt-6-luna", "gpt-6-astra-2026-09-08", "gpt-6.1-sol(high)", "gpt-6.1-sol-2026-10-01"} {
+	for _, model := range []string{"gpt-6-sol(high)", "gpt-6-luna", "gpt-6-astra-2026-09-08", "gpt-6.1-sol(high)", "gpt-6.1-sol-2026-10-01", "gpt-6.2-astra(max)", "gpt-6.2-sol"} {
 		body := map[string]any{"model": model, "input": "hello", "prompt_cache_options": map[string]any{"ttl": "30m"}}
 		normalizeResponsesBody(body, config{}, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
 		if _, ok := body["prompt_cache_options"]; !ok {
@@ -998,7 +998,7 @@ func TestUltrafastTierIsGatedToSupportedModels(t *testing.T) {
 			t.Fatalf("%s on astra: info=%q body=%v, want ultrafast", tier, info.ServiceTier, body["service_tier"])
 		}
 	}
-	for _, model := range []string{"gpt-6-astra-2026-09-08", "gpt-6.1-sol", "gpt-6.1-sol(high)", "gpt-6.1-sol-2026-10-01"} {
+	for _, model := range []string{"gpt-6-astra-2026-09-08", "gpt-6.1-sol", "gpt-6.1-sol(high)", "gpt-6.1-sol-2026-10-01", "gpt-6.2-astra", "gpt-6.2-sol(high)"} {
 		body := map[string]any{"model": model, "input": "hi", "service_tier": "ultrafast"}
 		info := normalizeResponsesBody(body, config{}, req)
 		if info.ServiceTier != "ultrafast" || body["service_tier"] != "ultrafast" {
@@ -1029,6 +1029,7 @@ func TestUltrafastModelSuffixSelectsTier(t *testing.T) {
 		{"gpt-6-astra(max)(ultrafast)", "gpt-6-astra", "max", "ultrafast"},
 		{"gpt-6-astra(ultra-fast)", "gpt-6-astra", "", "ultrafast"},
 		{"gpt-6.1-sol(max)(ultrafast)", "gpt-6.1-sol", "max", "ultrafast"},
+		{"gpt-6.2-sol(max)(ultrafast)", "gpt-6.2-sol", "max", "ultrafast"},
 		{"gpt-6-sol(max)(ultrafast)", "gpt-6-sol", "max", ""},
 	}
 	for _, test := range tests {
