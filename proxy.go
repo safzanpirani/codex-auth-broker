@@ -228,7 +228,7 @@ func (p *responsesProxy) fetchUpstreamModels(ctx context.Context, acct *account)
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
+	resp, _, err := p.doWithAuthRecovery(p.client, acct, access, req)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -354,7 +354,7 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 	if n == 0 {
 		return nil, &dispatchFailure{status: http.StatusBadGateway, message: "no Codex accounts configured"}
 	}
-	var lastRateLimit *dispatchFailure
+	var lastRateLimit, lastTokenReject *dispatchFailure
 	var lastAuthErr error
 	for attempt := 0; attempt < n; attempt++ {
 		if ctx.Err() != nil {
@@ -391,11 +391,18 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 		if err != nil {
 			return nil, &dispatchFailure{status: http.StatusBadGateway, message: "build upstream request failed"}
 		}
-		resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
+		resp, tokenRejected, err := p.doWithAuthRecovery(p.client, acct, access, req)
 		if err != nil {
 			// Transport failure is not a rate limit; surface it rather than
 			// burning other accounts on what is likely a broker-side problem.
 			return nil, &dispatchFailure{status: http.StatusBadGateway, message: "upstream request failed: " + err.Error()}
+		}
+		if tokenRejected {
+			rejectBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			lastTokenReject = &dispatchFailure{status: resp.StatusCode, body: rejectBody, upstreamHeaders: diagnosticUpstreamHeaders(resp.Header)}
+			p.benchTokenRejected(acct, n, attempt)
+			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			rlBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -423,6 +430,9 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 		log.Printf("codex all %d accounts rate-limited; next reset %s", n, lastRateLimit.retryAfter.UTC().Format(time.RFC3339))
 		return nil, lastRateLimit
 	}
+	if lastTokenReject != nil {
+		return nil, lastTokenReject
+	}
 	if lastAuthErr != nil {
 		return nil, &dispatchFailure{status: http.StatusBadGateway, message: "Codex auth failed: " + lastAuthErr.Error()}
 	}
@@ -430,37 +440,46 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 }
 
 // doWithAuthRecovery sends req, built with access for acct, and recovers once
-// from an upstream 401. The Codex backend can reject an access token as
-// token_expired days before its JWT exp (the session was invalidated
-// server-side), and the exp-based refresh in current would keep sending it. On
-// a 401 the token is force-refreshed (single-flight and rate-limited per
-// account, see forceRefresh) and req is replayed once with the new token; the
-// replay's response is returned whatever its status. When the refresh fails or
-// req cannot be replayed, the original 401 is returned with its body intact.
-// Like codex-rs, any 401 counts: the backend uses it only for a bad token.
-func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, access accessMaterial, req *http.Request) (*http.Response, error) {
-	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
-		return resp, err
+// from an upstream 401 that rejects the access token. The Codex backend can
+// answer token_expired days before the token's JWT exp (the session was
+// invalidated server-side), and the exp-based refresh in current would keep
+// sending it. On such a 401 the token is force-refreshed (single-flight and
+// paced per account, see forceRefresh) and req is replayed once with the new
+// token. tokenRejected reports that the returned response is still a token
+// 401: the refresh failed, was paused, or the new token was rejected too. Its
+// body is buffered; callers that can rotate should bench acct (see
+// benchTokenRejected) and try the next account. A 401 whose body names some
+// other problem passes through untouched, with tokenRejected false.
+func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, access accessMaterial, req *http.Request) (resp *http.Response, tokenRejected bool, err error) {
+	resp, err = client.Do(req)
+	if err != nil {
+		return nil, false, err
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(body))
+	body, rejected := bufferTokenRejection(resp)
+	if !rejected {
+		return resp, false, nil
+	}
 	summary := summarizeUpstreamError(body, resp.StatusCode)
 	if req.Body != nil && req.GetBody == nil {
 		log.Printf("codex account %s: upstream rejected the access token (%s); request body cannot be replayed, not refreshing", acct.label, summary)
-		return resp, nil
+		return resp, true, nil
 	}
 	ctx := req.Context()
 	fresh, err := acct.mgr.forceRefresh(ctx, access.AccessToken)
 	if err != nil {
-		log.Printf("codex account %s: upstream rejected the access token (%s); forced refresh failed: %v; returning the upstream 401", acct.label, summary, err)
-		return resp, nil
+		if throttled, ok := errors.AsType[*forcedRefreshThrottledError](err); ok {
+			if throttled.firstInWindow {
+				log.Printf("codex account %s: upstream rejected the access token (%s); %v (logged once per pause)", acct.label, summary, err)
+			}
+		} else {
+			log.Printf("codex account %s: upstream rejected the access token (%s); forced refresh failed: %v", acct.label, summary, err)
+		}
+		return resp, true, nil
 	}
 	retry := req.Clone(ctx)
 	if req.GetBody != nil {
 		if retry.Body, err = req.GetBody(); err != nil {
-			return resp, nil
+			return resp, true, nil
 		}
 	}
 	retry.Header.Set("Authorization", "Bearer "+fresh.AccessToken)
@@ -471,12 +490,58 @@ func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, 
 		acct.label, summary, fresh.Refreshed, fresh.ExpiresAt.UTC().Format(time.RFC3339))
 	retryResp, err := client.Do(retry)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if retryResp.StatusCode == http.StatusUnauthorized {
-		log.Printf("codex account %s: upstream rejected the refreshed token too; returning its 401", acct.label)
+	if retryBody, rejected := bufferTokenRejection(retryResp); rejected {
+		log.Printf("codex account %s: upstream rejected the refreshed token too (%s)", acct.label, summarizeUpstreamError(retryBody, retryResp.StatusCode))
+		return retryResp, true, nil
 	}
-	return retryResp, nil
+	return retryResp, false, nil
+}
+
+// bufferTokenRejection reports whether resp is a 401 rejecting the access
+// token. For any 401 it replaces the body with a buffered copy (64 KiB cap),
+// returned too, so the caller can still relay it.
+func bufferTokenRejection(resp *http.Response) ([]byte, bool) {
+	if resp.StatusCode != http.StatusUnauthorized {
+		return nil, false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return body, upstreamTokenRejected(body)
+}
+
+// upstreamTokenRejected reports whether a 401 body blames the access token
+// (expired, invalidated, revoked, unparseable): the only 401 a refresh can fix.
+// A bare 401 counts too, since the Codex backend sends one for a bad token.
+func upstreamTokenRejected(body []byte) bool {
+	if code := strings.ToLower(upstreamErrorCode(body)); code != "" {
+		return strings.Contains(code, "token") || code == "invalid_authentication"
+	}
+	text := strings.ToLower(string(bytes.TrimSpace(body)))
+	if text == "" {
+		return true
+	}
+	for _, marker := range []string{"token", "sign in", "signing in", "authenticat"} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// benchTokenRejected cools an account whose token upstream still rejects after
+// recovery, so the pool rotates past it. A single-account pool is left alone:
+// there is nothing to rotate to, and benching would swap the accurate upstream
+// 401 for local "rate-limited" failures until the cooldown ends.
+func (p *responsesProxy) benchTokenRejected(acct *account, poolSize, attempt int) {
+	if poolSize < 2 {
+		return
+	}
+	now := time.Now()
+	acct.cool(now, now.Add(authErrorCooldown), "upstream rejected the access token")
+	log.Printf("codex account %s: access token still rejected; benched for %s, rotating (%d/%d)", acct.label, authErrorCooldown, attempt+1, poolSize)
 }
 
 func (p *responsesProxy) buildUpstreamRequest(ctx context.Context, encoded []byte, info requestInfo, body map[string]any, r *http.Request, access accessMaterial) (*http.Request, error) {

@@ -110,9 +110,16 @@ func (p *responsesProxy) postSubscription(ctx context.Context, endpoint string, 
 			req.Header[key] = append([]string(nil), values...)
 		}
 		p.setClientIdentity(req)
-		resp, err := p.doWithAuthRecovery(&client, acct, access, req)
+		resp, tokenRejected, err := p.doWithAuthRecovery(&client, acct, access, req)
 		if err != nil {
 			return nil, nil, &dispatchFailure{status: http.StatusBadGateway, message: "subscription request failed; not retried"}
+		}
+		if tokenRejected {
+			// A token 401 means upstream never created the call, so another
+			// account may serve it.
+			_, lastFailure = readCapabilityResponse(resp, 64*1024)
+			p.benchTokenRejected(acct, n, attempt)
+			continue
 		}
 		if resp.StatusCode != http.StatusTooManyRequests {
 			if resp.StatusCode < http.StatusBadRequest {

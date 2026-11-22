@@ -149,12 +149,20 @@ func (p *responsesProxy) dialResponsesWebSocket(ctx context.Context, r *http.Req
 			})
 		}
 		conn, response, err := dial()
-		if err != nil && response != nil && response.StatusCode == http.StatusUnauthorized {
+		tokenRejected := false
+		if err != nil && response != nil {
+			_, tokenRejected = bufferTokenRejection(response)
+		}
+		if tokenRejected {
 			// Same early token_expired recovery as doWithAuthRecovery: one forced
-			// refresh (shared and rate-limited per account), then one redial.
+			// refresh (shared and paced per account), then one redial.
 			fresh, refreshErr := acct.mgr.forceRefresh(ctx, access.AccessToken)
-			if refreshErr != nil {
-				log.Printf("codex account %s: websocket handshake rejected the access token (401); forced refresh failed: %v; returning the upstream 401", acct.label, refreshErr)
+			if throttled, ok := errors.AsType[*forcedRefreshThrottledError](refreshErr); ok {
+				if throttled.firstInWindow {
+					log.Printf("codex account %s: websocket handshake rejected the access token (401); %v (logged once per pause)", acct.label, refreshErr)
+				}
+			} else if refreshErr != nil {
+				log.Printf("codex account %s: websocket handshake rejected the access token (401); forced refresh failed: %v", acct.label, refreshErr)
 			} else {
 				log.Printf("codex account %s: websocket handshake rejected the access token (401); redialing once with a refreshed token (refreshed_now=%t)", acct.label, fresh.Refreshed)
 				headers.Set("Authorization", "Bearer "+fresh.AccessToken)
@@ -162,6 +170,10 @@ func (p *responsesProxy) dialResponsesWebSocket(ctx context.Context, r *http.Req
 					headers.Set("chatgpt-account-id", fresh.AccountID)
 				}
 				conn, response, err = dial()
+				tokenRejected = false
+				if err != nil && response != nil {
+					_, tokenRejected = bufferTokenRejection(response)
+				}
 			}
 		}
 		if err == nil {
@@ -169,6 +181,10 @@ func (p *responsesProxy) dialResponsesWebSocket(ctx context.Context, r *http.Req
 			return conn, response, acct, nil
 		}
 		lastResponse, lastErr = response, err
+		if tokenRejected {
+			p.benchTokenRejected(acct, n, attempt)
+			continue
+		}
 		if response == nil || response.StatusCode != http.StatusTooManyRequests {
 			break
 		}

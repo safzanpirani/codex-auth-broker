@@ -24,20 +24,57 @@ const (
 	codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 	codexTokenURL = "https://auth.openai.com/oauth/token"
 	// forcedRefreshMinInterval bounds forced refreshes (see forceRefresh) to one
-	// per account per window, so an account whose fresh token is rejected too
+	// per account per window once the token endpoint has answered (new tokens or
+	// a clear OAuth rejection), so an account whose fresh token is rejected too
 	// does not rotate its refresh token on every request.
 	forcedRefreshMinInterval = 5 * time.Minute
+	// forcedRefreshRetryBackoff is the much shorter pause after a forced refresh
+	// that failed without an OAuth verdict (transport error, timeout, 5xx). It
+	// only stops requests queued behind the failed attempt from each repeating
+	// it while holding the auth lock.
+	forcedRefreshRetryBackoff = 15 * time.Second
 )
 
-var errForcedRefreshThrottled = errors.New("forced token refresh skipped: one already ran in the last " + forcedRefreshMinInterval.String())
+// forcedRefreshThrottledError is returned by forceRefresh while the account is
+// inside a refresh pause. firstInWindow is true for exactly one caller per
+// pause, so callers can log the skip once rather than per request.
+type forcedRefreshThrottledError struct {
+	until         time.Time
+	firstInWindow bool
+}
+
+func (e *forcedRefreshThrottledError) Error() string {
+	return "forced token refresh skipped until " + e.until.UTC().Format(time.RFC3339)
+}
+
+// tokenRefreshHTTPError is a non-2xx answer from the OAuth token endpoint.
+type tokenRefreshHTTPError struct {
+	status int
+	suffix string
+}
+
+func (e *tokenRefreshHTTPError) Error() string {
+	return fmt.Sprintf("token refresh failed with HTTP %d%s", e.status, e.suffix)
+}
+
+// definitiveRefreshFailure reports whether the token endpoint itself refused the
+// refresh (a 4xx such as invalid_grant or refresh_token_reused), as opposed to
+// a failure that says nothing about the refresh token (transport, timeout, 5xx).
+func definitiveRefreshFailure(err error) bool {
+	httpErr, ok := errors.AsType[*tokenRefreshHTTPError](err)
+	return ok && httpErr.status >= 400 && httpErr.status < 500 && httpErr.status != http.StatusRequestTimeout
+}
 
 type authManager struct {
 	authFile    string
 	refreshSkew time.Duration
 	client      *http.Client
 	mu          sync.Mutex
-	// lastForced is when forceRefresh last called the token endpoint; guarded by mu.
-	lastForced time.Time
+	// forcedPausedUntil blocks further forced refreshes until it passes, and
+	// throttleNoted records that one caller was told about the current pause.
+	// Both guarded by mu.
+	forcedPausedUntil time.Time
+	throttleNoted     bool
 }
 
 type accessMaterial struct {
@@ -84,9 +121,10 @@ func (m *authManager) current(ctx context.Context) (accessMaterial, error) {
 // its JWT exp is still ahead (the session was invalidated server-side). Calls
 // serialize on the mutex and the auth file lock, so concurrent requests holding
 // the same rejected token share one refresh: the first one refreshes, the rest
-// find a different token on disk and reuse it. At most one forced refresh per
-// forcedRefreshMinInterval reaches the token endpoint; later ones within the
-// window return errForcedRefreshThrottled.
+// find a different token on disk and reuse it. After the token endpoint answers
+// (success or an OAuth rejection) the account gets no further forced refresh
+// for forcedRefreshMinInterval; after a failure without a verdict, only for
+// forcedRefreshRetryBackoff. Calls inside a pause get forcedRefreshThrottledError.
 func (m *authManager) forceRefresh(ctx context.Context, rejectedToken string) (accessMaterial, error) {
 	return m.withLockedDocument(ctx, func(doc authDocument) (accessMaterial, error) {
 		if doc.tokens.AccessToken != rejectedToken {
@@ -96,11 +134,20 @@ func (m *authManager) forceRefresh(ctx context.Context, rejectedToken string) (a
 			}
 			return materialFromDocument(doc, expiresAt, false), nil
 		}
-		if !m.lastForced.IsZero() && time.Since(m.lastForced) < forcedRefreshMinInterval {
-			return accessMaterial{}, errForcedRefreshThrottled
+		now := time.Now()
+		if now.Before(m.forcedPausedUntil) {
+			first := !m.throttleNoted
+			m.throttleNoted = true
+			return accessMaterial{}, &forcedRefreshThrottledError{until: m.forcedPausedUntil, firstInWindow: first}
 		}
-		m.lastForced = time.Now()
-		return m.refreshDocument(ctx, doc)
+		material, err := m.refreshDocument(ctx, doc)
+		pause := forcedRefreshRetryBackoff
+		if err == nil || definitiveRefreshFailure(err) {
+			pause = forcedRefreshMinInterval
+		}
+		m.forcedPausedUntil = time.Now().Add(pause)
+		m.throttleNoted = false
+		return material, err
 	})
 }
 
@@ -135,12 +182,15 @@ func (m *authManager) withLockedDocument(ctx context.Context, fn func(authDocume
 }
 
 // refreshDocument exchanges doc's refresh token and persists the new tokens.
-// The caller holds the locks taken by withLockedDocument.
+// The caller holds the locks taken by withLockedDocument. The exchange ignores
+// cancellation of ctx (m.client carries its own timeout): once auth.openai.com
+// rotates the refresh token, abandoning the response would lose the only copy
+// of the new one, and the next refresh would fail as refresh_token_reused.
 func (m *authManager) refreshDocument(ctx context.Context, doc authDocument) (accessMaterial, error) {
 	if strings.TrimSpace(doc.tokens.RefreshToken) == "" {
 		return accessMaterial{}, errors.New("Codex auth file is missing refresh_token")
 	}
-	refreshed, err := m.refresh(ctx, doc.tokens.RefreshToken)
+	refreshed, err := m.refresh(context.WithoutCancel(ctx), doc.tokens.RefreshToken)
 	if err != nil {
 		return accessMaterial{}, err
 	}
@@ -181,7 +231,7 @@ func (m *authManager) refresh(ctx context.Context, refreshToken string) (tokenRe
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return tokenResponse{}, fmt.Errorf("token refresh failed with HTTP %d%s", resp.StatusCode, oauthErrorSuffix(body))
+		return tokenResponse{}, &tokenRefreshHTTPError{status: resp.StatusCode, suffix: oauthErrorSuffix(body)}
 	}
 	var parsed tokenResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {

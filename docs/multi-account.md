@@ -140,13 +140,20 @@ upstream never sees more than one probe per interval per account.
 (2 minutes) and the pool rotates past it, so one broken login does not take the
 broker down.
 
-**Early token rejection.** When upstream answers `401` (for example
-`token_expired` while the JWT `exp` is still days away), the broker force-refreshes
-that account's token once, writes the new `auth.json` the same way a normal
-refresh does, and replays the request once on the same account. Concurrent
-requests that hit the same `401` share that one refresh, and an account gets at
-most one forced refresh per 5 minutes; a failed refresh returns the original
-`401` to the client.
+**Early token rejection.** When upstream answers `401` and the body blames the
+token (for example `token_expired` while the JWT `exp` is still days away), the
+broker force-refreshes that account's token once, writes the new `auth.json` the
+same way a normal refresh does, and replays the request once on the same
+account. Concurrent requests that hit the same `401` share that one refresh.
+After the token endpoint answers (new tokens or an OAuth rejection such as
+`refresh_token_reused`) the account gets no further forced refresh for 5
+minutes; after a transport error, timeout or 5xx, only for 15 seconds. The token
+exchange is not abandoned when the client disconnects, so a rotated refresh
+token is never lost. If the token is still rejected, the account is benched for
+the auth-error cooldown (2 minutes) and the request moves to the next account;
+the client gets the `401` only when no account is left. A single-account broker
+is not benched and relays the `401`. A `401` that names another problem is
+relayed without a refresh.
 
 ## Observability
 

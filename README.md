@@ -17,11 +17,11 @@ Codex account.
 
 - Reads the existing Codex CLI auth file, usually `~/.codex/auth.json`.
 - Refreshes the Codex access token locally when needed: shortly before its JWT
-  expiry (`--refresh-skew`), and once when upstream rejects it with HTTP 401
-  (for example `token_expired` days before the JWT `exp`), then replays the
+  expiry (`--refresh-skew`), and once when upstream rejects the token with HTTP
+  401 (for example `token_expired` days before the JWT `exp`), then replays the
   request once. Forced refreshes are shared by concurrent requests and limited
-  to one per account per 5 minutes; if the refresh fails, the original 401 is
-  returned.
+  to one per account per 5 minutes; if the token is still rejected, the request
+  moves to the next pooled account, and the 401 is returned when none is left.
 - Calls the ChatGPT Codex Responses backend with access-only auth.
 - Exposes:
   - `GET /healthz`
