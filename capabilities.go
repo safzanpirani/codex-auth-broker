@@ -110,7 +110,7 @@ func (p *responsesProxy) postSubscription(ctx context.Context, endpoint string, 
 			req.Header[key] = append([]string(nil), values...)
 		}
 		p.setClientIdentity(req)
-		resp, err := client.Do(req)
+		resp, err := p.doWithAuthRecovery(&client, acct, access, req)
 		if err != nil {
 			return nil, nil, &dispatchFailure{status: http.StatusBadGateway, message: "subscription request failed; not retried"}
 		}

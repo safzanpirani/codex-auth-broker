@@ -23,13 +23,21 @@ import (
 const (
 	codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 	codexTokenURL = "https://auth.openai.com/oauth/token"
+	// forcedRefreshMinInterval bounds forced refreshes (see forceRefresh) to one
+	// per account per window, so an account whose fresh token is rejected too
+	// does not rotate its refresh token on every request.
+	forcedRefreshMinInterval = 5 * time.Minute
 )
+
+var errForcedRefreshThrottled = errors.New("forced token refresh skipped: one already ran in the last " + forcedRefreshMinInterval.String())
 
 type authManager struct {
 	authFile    string
 	refreshSkew time.Duration
 	client      *http.Client
 	mu          sync.Mutex
+	// lastForced is when forceRefresh last called the token endpoint; guarded by mu.
+	lastForced time.Time
 }
 
 type accessMaterial struct {
@@ -60,6 +68,45 @@ type tokenResponse struct {
 }
 
 func (m *authManager) current(ctx context.Context) (accessMaterial, error) {
+	return m.withLockedDocument(ctx, func(doc authDocument) (accessMaterial, error) {
+		expiresAt, err := jwtExpiresAt(doc.tokens.AccessToken)
+		if err != nil {
+			return accessMaterial{}, err
+		}
+		if expiresAt.After(time.Now().Add(m.refreshSkew)) {
+			return materialFromDocument(doc, expiresAt, false), nil
+		}
+		return m.refreshDocument(ctx, doc)
+	})
+}
+
+// forceRefresh replaces an access token that upstream rejected with 401 although
+// its JWT exp is still ahead (the session was invalidated server-side). Calls
+// serialize on the mutex and the auth file lock, so concurrent requests holding
+// the same rejected token share one refresh: the first one refreshes, the rest
+// find a different token on disk and reuse it. At most one forced refresh per
+// forcedRefreshMinInterval reaches the token endpoint; later ones within the
+// window return errForcedRefreshThrottled.
+func (m *authManager) forceRefresh(ctx context.Context, rejectedToken string) (accessMaterial, error) {
+	return m.withLockedDocument(ctx, func(doc authDocument) (accessMaterial, error) {
+		if doc.tokens.AccessToken != rejectedToken {
+			expiresAt, err := jwtExpiresAt(doc.tokens.AccessToken)
+			if err != nil {
+				return accessMaterial{}, err
+			}
+			return materialFromDocument(doc, expiresAt, false), nil
+		}
+		if !m.lastForced.IsZero() && time.Since(m.lastForced) < forcedRefreshMinInterval {
+			return accessMaterial{}, errForcedRefreshThrottled
+		}
+		m.lastForced = time.Now()
+		return m.refreshDocument(ctx, doc)
+	})
+}
+
+// withLockedDocument runs fn on the current auth document while holding the
+// in-process mutex and the cross-process file lock.
+func (m *authManager) withLockedDocument(ctx context.Context, fn func(authDocument) (accessMaterial, error)) (accessMaterial, error) {
 	if err := ctx.Err(); err != nil {
 		return accessMaterial{}, err
 	}
@@ -84,13 +131,12 @@ func (m *authManager) current(ctx context.Context) (accessMaterial, error) {
 	if err != nil {
 		return accessMaterial{}, err
 	}
-	expiresAt, err := jwtExpiresAt(doc.tokens.AccessToken)
-	if err != nil {
-		return accessMaterial{}, err
-	}
-	if expiresAt.After(time.Now().Add(m.refreshSkew)) {
-		return materialFromDocument(doc, expiresAt, false), nil
-	}
+	return fn(doc)
+}
+
+// refreshDocument exchanges doc's refresh token and persists the new tokens.
+// The caller holds the locks taken by withLockedDocument.
+func (m *authManager) refreshDocument(ctx context.Context, doc authDocument) (accessMaterial, error) {
 	if strings.TrimSpace(doc.tokens.RefreshToken) == "" {
 		return accessMaterial{}, errors.New("Codex auth file is missing refresh_token")
 	}

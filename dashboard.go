@@ -161,7 +161,7 @@ func (p *responsesProxy) fetchCodexUsage(ctx context.Context) (map[string]any, i
 		req.Header.Set("ChatGPT-Account-Id", access.AccountID)
 	}
 
-	resp, err := p.client.Do(req)
+	resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
 	if err != nil {
 		return nil, http.StatusBadGateway, fmt.Errorf("usage request failed: %w", err)
 	}

@@ -73,7 +73,7 @@ func (p *responsesProxy) handleAlphaSearch(w http.ResponseWriter, r *http.Reques
 	req.Header.Set("Accept", "application/json")
 	p.setClientIdentity(req)
 
-	resp, err := p.client.Do(req)
+	resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
 	if err != nil {
 		logEntry.markError(http.StatusBadGateway, err.Error())
 		writeProxyError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())

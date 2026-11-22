@@ -140,6 +140,14 @@ upstream never sees more than one probe per interval per account.
 (2 minutes) and the pool rotates past it, so one broken login does not take the
 broker down.
 
+**Early token rejection.** When upstream answers `401` (for example
+`token_expired` while the JWT `exp` is still days away), the broker force-refreshes
+that account's token once, writes the new `auth.json` the same way a normal
+refresh does, and replays the request once on the same account. Concurrent
+requests that hit the same `401` share that one refresh, and an account gets at
+most one forced refresh per 5 minutes; a failed refresh returns the original
+`401` to the client.
+
 ## Observability
 
 `/healthz` reports aggregate pool availability without exposing account

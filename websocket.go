@@ -141,11 +141,29 @@ func (p *responsesProxy) dialResponsesWebSocket(ctx context.Context, r *http.Req
 				headers.Set(codexRoutingHintHeader, buildCodexRoutingHint(model, ""))
 			}
 		}
-		conn, response, err := websocket.Dial(ctx, p.cfg.upstreamURL, &websocket.DialOptions{
-			HTTPClient:      webSocketHTTPClient(p.client),
-			HTTPHeader:      headers,
-			CompressionMode: websocket.CompressionContextTakeover,
-		})
+		dial := func() (*websocket.Conn, *http.Response, error) {
+			return websocket.Dial(ctx, p.cfg.upstreamURL, &websocket.DialOptions{
+				HTTPClient:      webSocketHTTPClient(p.client),
+				HTTPHeader:      headers,
+				CompressionMode: websocket.CompressionContextTakeover,
+			})
+		}
+		conn, response, err := dial()
+		if err != nil && response != nil && response.StatusCode == http.StatusUnauthorized {
+			// Same early token_expired recovery as doWithAuthRecovery: one forced
+			// refresh (shared and rate-limited per account), then one redial.
+			fresh, refreshErr := acct.mgr.forceRefresh(ctx, access.AccessToken)
+			if refreshErr != nil {
+				log.Printf("codex account %s: websocket handshake rejected the access token (401); forced refresh failed: %v; returning the upstream 401", acct.label, refreshErr)
+			} else {
+				log.Printf("codex account %s: websocket handshake rejected the access token (401); redialing once with a refreshed token (refreshed_now=%t)", acct.label, fresh.Refreshed)
+				headers.Set("Authorization", "Bearer "+fresh.AccessToken)
+				if fresh.AccountID != "" {
+					headers.Set("chatgpt-account-id", fresh.AccountID)
+				}
+				conn, response, err = dial()
+			}
+		}
 		if err == nil {
 			acct.clearCooldown()
 			return conn, response, acct, nil

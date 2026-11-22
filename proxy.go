@@ -228,7 +228,7 @@ func (p *responsesProxy) fetchUpstreamModels(ctx context.Context, acct *account)
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := p.client.Do(req)
+	resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
 	if err != nil {
 		return nil, fmt.Errorf("upstream request failed: %w", err)
 	}
@@ -391,7 +391,7 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 		if err != nil {
 			return nil, &dispatchFailure{status: http.StatusBadGateway, message: "build upstream request failed"}
 		}
-		resp, err := p.client.Do(req)
+		resp, err := p.doWithAuthRecovery(p.client, acct, access, req)
 		if err != nil {
 			// Transport failure is not a rate limit; surface it rather than
 			// burning other accounts on what is likely a broker-side problem.
@@ -427,6 +427,56 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 		return nil, &dispatchFailure{status: http.StatusBadGateway, message: "Codex auth failed: " + lastAuthErr.Error()}
 	}
 	return nil, &dispatchFailure{status: http.StatusTooManyRequests, message: "all Codex accounts are rate-limited", retryAfter: p.pool.soonestReset(time.Now())}
+}
+
+// doWithAuthRecovery sends req, built with access for acct, and recovers once
+// from an upstream 401. The Codex backend can reject an access token as
+// token_expired days before its JWT exp (the session was invalidated
+// server-side), and the exp-based refresh in current would keep sending it. On
+// a 401 the token is force-refreshed (single-flight and rate-limited per
+// account, see forceRefresh) and req is replayed once with the new token; the
+// replay's response is returned whatever its status. When the refresh fails or
+// req cannot be replayed, the original 401 is returned with its body intact.
+// Like codex-rs, any 401 counts: the backend uses it only for a bad token.
+func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, access accessMaterial, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	summary := summarizeUpstreamError(body, resp.StatusCode)
+	if req.Body != nil && req.GetBody == nil {
+		log.Printf("codex account %s: upstream rejected the access token (%s); request body cannot be replayed, not refreshing", acct.label, summary)
+		return resp, nil
+	}
+	ctx := req.Context()
+	fresh, err := acct.mgr.forceRefresh(ctx, access.AccessToken)
+	if err != nil {
+		log.Printf("codex account %s: upstream rejected the access token (%s); forced refresh failed: %v; returning the upstream 401", acct.label, summary, err)
+		return resp, nil
+	}
+	retry := req.Clone(ctx)
+	if req.GetBody != nil {
+		if retry.Body, err = req.GetBody(); err != nil {
+			return resp, nil
+		}
+	}
+	retry.Header.Set("Authorization", "Bearer "+fresh.AccessToken)
+	if fresh.AccountID != "" {
+		retry.Header.Set("ChatGPT-Account-Id", fresh.AccountID)
+	}
+	log.Printf("codex account %s: upstream rejected the access token (%s); retrying once with a refreshed token (refreshed_now=%t expires_at=%s)",
+		acct.label, summary, fresh.Refreshed, fresh.ExpiresAt.UTC().Format(time.RFC3339))
+	retryResp, err := client.Do(retry)
+	if err != nil {
+		return nil, err
+	}
+	if retryResp.StatusCode == http.StatusUnauthorized {
+		log.Printf("codex account %s: upstream rejected the refreshed token too; returning its 401", acct.label)
+	}
+	return retryResp, nil
 }
 
 func (p *responsesProxy) buildUpstreamRequest(ctx context.Context, encoded []byte, info requestInfo, body map[string]any, r *http.Request, access accessMaterial) (*http.Request, error) {
