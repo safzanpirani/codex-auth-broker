@@ -126,10 +126,22 @@ type resetManager struct {
 	state resetState
 }
 
-func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err error) {
+func newResetManager(path string, upstream *resetUpstream, authPaths ...string) (_ *resetManager, err error) {
 	path, err = canonicalResetStatePath(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve reset state path: %w", err)
+	}
+	for _, authPath := range authPaths {
+		resolved, err := canonicalResetStatePath(authPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve auth path for reset scheduler: %w", err)
+		}
+		if path == resolved {
+			return nil, errors.New("reset-state-file must not be an auth file")
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create reset state directory: %w", err)
 	}
 	unlock, err := tryLockResetState(path + ".lock")
 	if err != nil {
@@ -198,38 +210,45 @@ func canonicalResetStatePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Resolve the directory even if this broker has not written a state file
-	// yet. Follow leaf symlinks too, including a link to a not-yet-created file.
-	for range 255 {
-		dir := filepath.Dir(path)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", err
-		}
-		dir, err = filepath.EvalSymlinks(dir)
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(dir, filepath.Base(path))
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return path, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			return path, nil
-		}
-		target, err := os.Readlink(path)
-		if err != nil {
-			return "", err
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
-		}
-		path = target
+	return resolveResetPath(path, 255)
+}
+
+// Resolve existing components and dangling symlinks without creating files or
+// directories, so the state path can be compared with auth paths first.
+func resolveResetPath(path string, linksLeft int) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(path); !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
 	}
-	return "", errors.New("too many reset state symlinks")
+	dir := filepath.Dir(path)
+	if dir == path {
+		return path, nil
+	}
+	dir, err := resolveResetPath(dir, linksLeft)
+	if err != nil {
+		return "", err
+	}
+	path = filepath.Join(dir, filepath.Base(path))
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	if linksLeft == 0 {
+		return "", errors.New("too many reset state symlinks")
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(dir, target)
+	}
+	return resolveResetPath(filepath.Clean(target), linksLeft-1)
 }
 
 func (m *resetManager) close() {

@@ -224,7 +224,7 @@ func (p *responsesProxy) configureResetScheduler() error {
 	if !p.cfg.resetScheduler {
 		return nil
 	}
-	m, err := newResetManager(p.cfg.resetStateFile, newResetUpstream(p, defaultResetCreditsURL))
+	m, err := newResetManager(p.cfg.resetStateFile, newResetUpstream(p, defaultResetCreditsURL), p.cfg.authFiles...)
 	if errors.Is(err, errResetStateVersion) {
 		log.Printf("reset scheduler disabled: %v", err)
 		return nil
@@ -451,18 +451,14 @@ func loadConfig(args []string) (config, error) {
 		cfg.authFiles = append(cfg.authFiles, ef)
 	}
 	cfg.authFile = cfg.authFiles[0]
-	if cfg.resetStateFile == "" {
+	if strings.TrimSpace(cfg.resetStateFile) == "" {
 		cfg.resetStateFile = filepath.Join(filepath.Dir(cfg.authFile), "reset-schedules.json")
-	}
-	statePath, err := canonicalAuthPath(cfg.resetStateFile)
-	if err != nil {
-		return cfg, err
-	}
-	cfg.resetStateFile = statePath
-	if cfg.resetScheduler {
-		if _, exists := seen[cfg.resetStateFile]; exists {
-			return cfg, errors.New("reset-state-file must not be an auth file")
+	} else {
+		statePath, err := expandPath(strings.TrimSpace(cfg.resetStateFile))
+		if err != nil {
+			return cfg, err
 		}
+		cfg.resetStateFile = statePath
 	}
 	if strings.TrimSpace(cfg.apiKey) == "" && strings.TrimSpace(cfg.apiKeyFile) != "" {
 		secret, err := readSecretFile(cfg.apiKeyFile)

@@ -999,3 +999,40 @@ func TestResetSchedulerMissingClaimIsNoOp(t *testing.T) {
 		t.Fatalf("missing claim changed scheduler state: %+v, %+v", jobs, events)
 	}
 }
+
+func TestResetSchedulerRejectsDanglingStateAliasToAuthFile(t *testing.T) {
+	dir := t.TempDir()
+	auth := filepath.Join(dir, "missing", "auth.json")
+	for _, name := range []string{"reset-schedules.json", "override.json"} {
+		t.Run(name, func(t *testing.T) {
+			state := filepath.Join(dir, name)
+			if err := os.Symlink(auth, state); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			t.Setenv("CODEX_AUTH_FILES", "")
+			args := []string{"--reset-scheduler", "--auth-files", filepath.Join(dir, "first.json") + "," + auth}
+			if name == "override.json" {
+				args = append(args, "--reset-state-file", state)
+			}
+			cfg, err := loadConfig(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := &responsesProxy{cfg: cfg}
+			if err := proxy.configureResetScheduler(); err == nil || err.Error() != "reset-state-file must not be an auth file" {
+				if proxy.resets != nil {
+					proxy.resets.close()
+				}
+				t.Fatalf("dangling state alias was not rejected: %v", err)
+			}
+			for _, path := range []string{filepath.Dir(auth), auth, auth + ".lock", state + ".lock"} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("path was touched before auth comparison: %q, %v", path, err)
+				}
+			}
+		})
+	}
+}
