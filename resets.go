@@ -34,6 +34,7 @@ var (
 	errResetActive     = errors.New("this credit already has an active schedule")
 	errResetDispatched = errors.New("this credit already has an unexpired dispatch; it will not be retried")
 	errResetLocked     = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
+	errResetDurability = errors.New("reset change was saved but its durability is uncertain")
 )
 
 type resetSchedule struct {
@@ -101,10 +102,11 @@ type resetState struct {
 }
 
 type resetManager struct {
-	upstream *resetUpstream
-	path     string
-	now      func() time.Time
-	unlock   func()
+	upstream     *resetUpstream
+	path         string
+	now          func() time.Time
+	unlock       func()
+	syncStateDir func(string) error
 
 	mu    sync.Mutex
 	state resetState
@@ -125,7 +127,8 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 	}()
 	m := &resetManager{
 		upstream: upstream, path: path, now: time.Now, unlock: unlock,
-		state: resetState{Version: resetStateVersion, Schedules: []resetJob{}, Events: []resetEvent{}},
+		syncStateDir: syncDir,
+		state:        resetState{Version: resetStateVersion, Schedules: []resetJob{}, Events: []resetEvent{}},
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -220,7 +223,10 @@ func (m *resetManager) saveLocked() error {
 	if err := os.Rename(f.Name(), m.path); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	if err := m.syncStateDir(dir); err != nil {
+		return fmt.Errorf("%w: %w", errResetDurability, err)
+	}
+	return nil
 }
 
 // A state transition and its event are one commit. In particular, never send
@@ -241,6 +247,11 @@ func (m *resetManager) commitLocked(index int, job resetJob, kind, message strin
 		}
 	}
 	if err := m.saveLocked(); err != nil {
+		if errors.Is(err, errResetDurability) {
+			// Rename installed the new state. Keep memory matching the visible
+			// file even though a crash might roll back the directory entry.
+			return err
+		}
 		if index < len(priorSchedules) {
 			priorSchedules[index] = previous
 		}

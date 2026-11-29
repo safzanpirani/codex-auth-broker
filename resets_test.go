@@ -712,3 +712,24 @@ func TestResetSchedulerErrorCodeAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestResetSchedulerRenameSurvivesDirectorySyncError(t *testing.T) {
+	f := newResetFixture(t)
+	f.m.syncStateDir = func(string) error { return errors.New("synthetic directory fsync failure") }
+	w := f.post("/schedules", f.input())
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), errResetDurability.Error()) {
+		t.Fatalf("post-rename error = %d %s", w.Code, w.Body)
+	}
+	data, err := os.ReadFile(f.m.path)
+	var disk resetState
+	if err != nil || json.Unmarshal(data, &disk) != nil || len(disk.Schedules) != 1 || len(disk.Events) != 1 {
+		t.Fatalf("renamed state unreadable: %v", err)
+	}
+	schedules, events := f.m.snapshot()
+	if len(schedules) != 1 || schedules[0].ID != disk.Schedules[0].ID || len(events) != 1 || events[0] != disk.Events[0] {
+		t.Fatalf("memory differs from renamed state: %+v %+v", schedules, events)
+	}
+	if duplicate := f.post("/schedules", f.input()); duplicate.Code != http.StatusConflict {
+		t.Fatalf("saved schedule was not protected: %d %s", duplicate.Code, duplicate.Body)
+	}
+}

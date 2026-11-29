@@ -259,6 +259,9 @@ func (p *responsesProxy) handleResetMutation(w http.ResponseWriter, r *http.Requ
 			status = http.StatusNotFound
 		case errors.Is(err, errResetActive), errors.Is(err, errResetLocked), errors.Is(err, errResetDispatched):
 			status = http.StatusConflict
+		case errors.Is(err, errResetDurability):
+			log.Printf("reset scheduler: %v", err)
+			status, message = http.StatusServiceUnavailable, errResetDurability.Error()
 		default:
 			if _, badInput := errors.AsType[resetInputError](err); badInput {
 				status = http.StatusBadRequest
