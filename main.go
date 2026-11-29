@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +79,8 @@ type config struct {
 	requestLogFile       string
 	requestLogMaxBytes   int64
 	maxConcurrent        int
+	resetScheduler       bool
+	resetStateFile       string
 }
 
 func main() {
@@ -156,6 +159,12 @@ func runServe(args []string) error {
 		limiter: newConcurrencyLimiter(cfg.maxConcurrent, defaultQueueWait),
 		keys:    keys,
 	}
+	if cfg.resetScheduler {
+		proxy.resets, err = newResetManager(cfg.resetStateFile, newResetUpstream(proxy, defaultResetCreditsURL))
+		if err != nil {
+			return err
+		}
+	}
 
 	mux := newServerMux(proxy)
 
@@ -191,6 +200,18 @@ func runServe(args []string) error {
 	} else {
 		log.Printf("upstream concurrency unlimited")
 	}
+	if proxy.resets != nil {
+		ctx, cancel := context.WithCancel(stop)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			proxy.resets.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	server := &http.Server{
 		Addr:              cfg.listen,
 		Handler:           mux,
@@ -211,6 +232,10 @@ func newServerMux(proxy *responsesProxy) *http.ServeMux {
 	mux.HandleFunc("GET /dashboard/api/usage/by-user", proxy.handleUsageByUser)
 	mux.HandleFunc("GET /dashboard/api/usage", proxy.handleCodexUsage)
 	mux.HandleFunc("GET /usage", proxy.handleCodexUsage)
+	mux.HandleFunc("GET "+resetAPIPath, proxy.handleResets)
+	mux.HandleFunc("POST "+resetAPIPath+"/schedules", proxy.handleResetMutation)
+	mux.HandleFunc("POST "+resetAPIPath+"/schedules/{id}/cancel", proxy.handleResetMutation)
+	mux.HandleFunc("POST "+resetAPIPath+"/schedules/{id}/reschedule", proxy.handleResetMutation)
 	mux.HandleFunc("GET /healthz", proxy.handleHealth)
 	mux.HandleFunc("GET /v1/models", proxy.withClientAuthentication(proxy.handleModels))
 	mux.HandleFunc("GET /v1/usage", proxy.withClientAuthentication(proxy.handleUsageSummary))
@@ -292,6 +317,7 @@ func loadConfig(args []string) (config, error) {
 		requestLogFile:       defaultRequestLogFile(),
 		requestLogMaxBytes:   defaultRequestLogMaxBytes,
 		maxConcurrent:        defaultMaxConcurrent,
+		resetScheduler:       os.Getenv("CODEX_AUTH_BROKER_RESET_SCHEDULER") == "1",
 	}
 	if value, present := os.LookupEnv("CODEX_AUTH_BROKER_REQUEST_LOG_FILE"); present {
 		cfg.requestLogFile = strings.TrimSpace(value)
@@ -356,6 +382,8 @@ func loadConfig(args []string) (config, error) {
 	fs.IntVar(&cfg.maxConcurrent, "max-concurrent", cfg.maxConcurrent, "maximum simultaneous upstream Codex calls; excess requests queue up to 120s then get 429; 0 disables the cap")
 	fs.Int64Var(&cfg.requestLogMaxBytes, "request-log-max-bytes", cfg.requestLogMaxBytes, "maximum persisted request metadata bytes; 0 keeps unlimited history")
 	fs.StringVar(&cfg.requestLogFile, "request-log-file", cfg.requestLogFile, "JSONL file for persistent request metadata; empty disables persistence")
+	fs.BoolVar(&cfg.resetScheduler, "reset-scheduler", cfg.resetScheduler, "enable scheduling of Codex rate-limit resets")
+	fs.StringVar(&cfg.resetStateFile, "reset-state-file", cfg.resetStateFile, "reset schedules JSON file (default: reset-schedules.json beside the first auth file)")
 	fs.Usage = func() { usage(fs.Output()) }
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
@@ -410,6 +438,20 @@ func loadConfig(args []string) (config, error) {
 		cfg.authFiles = append(cfg.authFiles, ef)
 	}
 	cfg.authFile = cfg.authFiles[0]
+	if cfg.resetStateFile == "" {
+		cfg.resetStateFile = filepath.Join(filepath.Dir(cfg.authFile), "reset-schedules.json")
+	} else {
+		statePath, err := canonicalAuthPath(cfg.resetStateFile)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.resetStateFile = statePath
+	}
+	if cfg.resetScheduler {
+		if _, exists := seen[cfg.resetStateFile]; exists {
+			return cfg, errors.New("reset-state-file must not be an auth file")
+		}
+	}
 	if strings.TrimSpace(cfg.apiKey) == "" && strings.TrimSpace(cfg.apiKeyFile) != "" {
 		secret, err := readSecretFile(cfg.apiKeyFile)
 		if err != nil {
@@ -499,6 +541,8 @@ Common flags:
   --request-log-max-bytes   Maximum persisted log bytes; 0 disables the cap
   --request-log-file       JSONL file for persistent request metadata; empty disables
   --max-concurrent         Cap on simultaneous upstream Codex calls (default 8; 0 = unlimited)
+  --reset-scheduler        Enable scheduling of Codex rate-limit resets (default off)
+  --reset-state-file       Reset schedules JSON file (default: beside the first auth file)
 `)
 }
 

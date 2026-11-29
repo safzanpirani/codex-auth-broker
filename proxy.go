@@ -49,6 +49,7 @@ type responsesProxy struct {
 	keys        *keyRegistry
 	liveCalls   liveCallStore
 	tierCatalog sync.Map // *account -> *accountTierCatalog
+	resets      *resetManager
 }
 
 // dispatchFailure describes why the failover loop could not return a usable

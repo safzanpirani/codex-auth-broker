@@ -1,0 +1,487 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+const (
+	resetArmed      = "armed"
+	resetProcessing = "processing"
+	resetRedeemed   = "redeemed"
+	resetFailed     = "failed"
+	resetMissed     = "missed"
+	resetCancelled  = "cancelled"
+
+	resetEventLimit = 100
+	resetRetryDelay = 20 * time.Second
+	resetRetrySlack = 5 * time.Second
+	resetMinLead    = 30 * time.Second
+)
+
+var (
+	errResetNotFound = errors.New("schedule not found")
+	errResetActive   = errors.New("this credit already has an active schedule")
+	errResetLocked   = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
+)
+
+type resetSchedule struct {
+	ID              string             `json:"id"`
+	AccountIDHint   string             `json:"account_id_hint"`
+	CreditID        string             `json:"credit_id"`
+	CreditExpiresAt time.Time          `json:"credit_expires_at"`
+	ScheduledFor    time.Time          `json:"scheduled_for"`
+	NextAttemptAt   *time.Time         `json:"next_attempt_at"`
+	OffsetMinutes   float64            `json:"offset_minutes"`
+	Status          string             `json:"status"`
+	Attempts        int                `json:"attempts"`
+	CreatedAt       time.Time          `json:"created_at"`
+	UpdatedAt       time.Time          `json:"updated_at"`
+	CompletedAt     *time.Time         `json:"completed_at"`
+	LastError       string             `json:"last_error,omitempty"`
+	Verification    *resetVerification `json:"verification"`
+}
+
+type resetVerification struct {
+	VerifiedAt     time.Time `json:"verified_at"`
+	TargetPresent  bool      `json:"target_present"`
+	AvailableCount int       `json:"available_count"`
+	Recovered      bool      `json:"recovered,omitempty"`
+}
+
+type resetJob struct {
+	resetSchedule
+	AccountID       string `json:"account_id"`
+	RedeemRequestID string `json:"redeem_request_id"`
+	BeforeCount     *int   `json:"available_count_before_consume,omitempty"`
+	ConsumeAccepted bool   `json:"consume_accepted,omitempty"`
+}
+
+func (job resetJob) active() bool {
+	return job.Status == resetArmed || job.Status == resetProcessing
+}
+
+func (job resetJob) dueAt() time.Time {
+	if job.NextAttemptAt != nil {
+		return *job.NextAttemptAt
+	}
+	return job.ScheduledFor
+}
+
+type resetEvent struct {
+	At         time.Time `json:"at"`
+	Kind       string    `json:"kind"`
+	Message    string    `json:"message"`
+	ScheduleID string    `json:"schedule_id"`
+}
+
+type resetState struct {
+	Version   int          `json:"version"`
+	Schedules []resetJob   `json:"schedules"`
+	Events    []resetEvent `json:"events"`
+}
+
+type resetManager struct {
+	upstream *resetUpstream
+	path     string
+	now      func() time.Time
+	verify   [3]time.Duration
+
+	mu    sync.Mutex
+	state resetState
+}
+
+func newResetManager(path string, upstream *resetUpstream) (*resetManager, error) {
+	m := &resetManager{
+		upstream: upstream, path: path, now: time.Now,
+		verify: [3]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second},
+		state:  resetState{Version: 1, Schedules: []resetJob{}, Events: []resetEvent{}},
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return m, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read reset state: %w", err)
+	}
+	if err := json.Unmarshal(data, &m.state); err != nil {
+		return nil, fmt.Errorf("decode reset state: %w", err)
+	}
+	if m.state.Version != 1 {
+		return nil, errors.New("unsupported reset state version")
+	}
+	ids := make(map[string]bool)
+	active := make(map[[2]string]bool)
+	for i, job := range m.state.Schedules {
+		switch job.Status {
+		case resetArmed, resetProcessing, resetRedeemed, resetFailed, resetMissed, resetCancelled:
+		default:
+			return nil, fmt.Errorf("reset state schedule %d has an invalid status", i+1)
+		}
+		key := [2]string{job.AccountID, job.CreditID}
+		if job.ID == "" || ids[job.ID] || job.AccountID == "" || job.CreditID == "" || job.RedeemRequestID == "" ||
+			job.ScheduledFor.IsZero() || !job.ScheduledFor.Before(job.CreditExpiresAt) || (job.active() && active[key]) {
+			return nil, fmt.Errorf("reset state schedule %d is invalid or duplicated", i+1)
+		}
+		ids[job.ID] = true
+		if job.active() {
+			active[key] = true
+		}
+		m.state.Schedules[i].AccountIDHint = resetAccountHint(job.AccountID)
+	}
+	if len(m.state.Events) > resetEventLimit {
+		m.state.Events = m.state.Events[len(m.state.Events)-resetEventLimit:]
+	}
+	return m, nil
+}
+
+func (m *resetManager) saveLocked() error {
+	dir := filepath.Dir(m.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".reset-schedules.*.tmp") // mode 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := json.NewEncoder(f).Encode(m.state); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), m.path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// A state transition and its event are one commit. In particular, never send
+// consume if either the processing claim or the inventory baseline failed to save.
+func (m *resetManager) commitLocked(index int, job resetJob, kind, message string) error {
+	priorSchedules, priorEvents := m.state.Schedules, m.state.Events
+	var previous resetJob
+	if index == len(priorSchedules) {
+		m.state.Schedules = append(priorSchedules, job)
+	} else {
+		previous = priorSchedules[index]
+		m.state.Schedules[index] = job
+	}
+	if kind != "" {
+		m.state.Events = append(priorEvents, resetEvent{job.UpdatedAt, kind, message, job.ID})
+		if len(m.state.Events) > resetEventLimit {
+			m.state.Events = m.state.Events[1:]
+		}
+	}
+	if err := m.saveLocked(); err != nil {
+		if index < len(priorSchedules) {
+			priorSchedules[index] = previous
+		}
+		m.state.Schedules, m.state.Events = priorSchedules, priorEvents
+		return fmt.Errorf("save reset state: %w", err)
+	}
+	return nil
+}
+
+func (m *resetManager) snapshot() ([]resetSchedule, []resetEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	schedules := make([]resetSchedule, len(m.state.Schedules))
+	for i, job := range m.state.Schedules {
+		schedules[i] = job.resetSchedule
+	}
+	events := make([]resetEvent, len(m.state.Events))
+	for i, event := range m.state.Events {
+		events[len(events)-1-i] = event
+	}
+	return schedules, events
+}
+
+func (m *resetManager) scheduleIndex(id string) int {
+	for i, job := range m.state.Schedules {
+		if job.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func newResetID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func (m *resetManager) arm(accountID, creditID string, expiry, when time.Time) (resetSchedule, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now().UTC()
+	if err := validateResetTime(now, expiry, when); err != nil {
+		return resetSchedule{}, err
+	}
+	for _, job := range m.state.Schedules {
+		if job.active() && job.AccountID == accountID && job.CreditID == creditID {
+			return resetSchedule{}, errResetActive
+		}
+	}
+	job := resetJob{
+		AccountID: accountID, RedeemRequestID: newResetID(),
+		resetSchedule: resetSchedule{
+			ID: newResetID(), AccountIDHint: resetAccountHint(accountID), CreditID: creditID,
+			CreditExpiresAt: expiry.UTC(), ScheduledFor: when.UTC(), Status: resetArmed,
+			CreatedAt: now, UpdatedAt: now, OffsetMinutes: resetOffset(expiry, when),
+		},
+	}
+	return job.resetSchedule, m.commitLocked(len(m.state.Schedules), job, resetArmed, "Schedule armed")
+}
+
+func (m *resetManager) change(id string, when *time.Time) (resetSchedule, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.scheduleIndex(id)
+	if i < 0 {
+		return resetSchedule{}, errResetNotFound
+	}
+	job := m.state.Schedules[i]
+	if job.Status != resetArmed || job.Attempts != 0 {
+		return resetSchedule{}, errResetLocked
+	}
+	now := m.now().UTC()
+	job.UpdatedAt = now
+	if when == nil {
+		job.Status = resetCancelled
+		job.CompletedAt = &now
+		return job.resetSchedule, m.commitLocked(i, job, resetCancelled, "Schedule cancelled")
+	}
+	if err := validateResetTime(now, job.CreditExpiresAt, *when); err != nil {
+		return resetSchedule{}, err
+	}
+	job.ScheduledFor = when.UTC()
+	job.OffsetMinutes = resetOffset(job.CreditExpiresAt, *when)
+	return job.resetSchedule, m.commitLocked(i, job, "rescheduled", "Schedule moved")
+}
+
+func resetOffset(expiry, when time.Time) float64 {
+	return math.Round(expiry.Sub(when).Minutes()*100) / 100
+}
+
+func (m *resetManager) run(ctx context.Context) {
+	start := m.now()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		m.tick(ctx, start)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// Only the executor runs tick. HTTP mutations share the claim's lock, so an
+// in-flight job cannot be cancelled, moved, or superseded.
+func (m *resetManager) tick(ctx context.Context, start time.Time) {
+	now := m.now()
+	var ids []string
+	m.mu.Lock()
+	for _, job := range m.state.Schedules {
+		if job.Status == resetProcessing || (job.Status == resetArmed && !job.dueAt().After(now)) {
+			ids = append(ids, job.ID)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := m.runJob(ctx, id, start); err != nil {
+			log.Printf("reset scheduler: %v", err)
+		}
+	}
+}
+
+func (m *resetManager) runJob(ctx context.Context, id string, start time.Time) error {
+	job, recovering, err := m.claim(id, start)
+	if err != nil || job.Status != resetProcessing {
+		return err
+	}
+	if recovering {
+		return m.recoverJob(ctx, job)
+	}
+	return m.execute(ctx, job)
+}
+
+func (m *resetManager) claim(id string, start time.Time) (resetJob, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.scheduleIndex(id)
+	job := m.state.Schedules[i]
+	if job.Status == resetProcessing {
+		return job, true, nil
+	}
+	now := m.now().UTC()
+	due := job.dueAt()
+	if job.Status != resetArmed || due.After(now) {
+		return resetJob{}, false, nil
+	}
+	job.UpdatedAt = now
+	job.NextAttemptAt = nil
+	if !now.Before(job.CreditExpiresAt) {
+		job.Status, job.CompletedAt = resetMissed, &now
+		job.LastError = "target credit expired before redemption could start"
+		return job, false, m.commitLocked(i, job, resetMissed, job.LastError)
+	}
+	job.Status = resetProcessing
+	job.Attempts++
+	kind, message := resetProcessing, "Redemption started"
+	if due.Before(start) {
+		kind = "late"
+		message = fmt.Sprintf("Redemption started %s after its scheduled attempt", now.Sub(due).Round(time.Second))
+	}
+	return job, false, m.commitLocked(i, job, kind, message)
+}
+
+func (m *resetManager) recordJob(job resetJob, kind, msg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job.UpdatedAt = m.now().UTC()
+	return m.commitLocked(m.scheduleIndex(job.ID), job, kind, msg)
+}
+
+func (m *resetManager) finish(job resetJob, status, reason string, verification *resetVerification) error {
+	now := m.now().UTC()
+	job.Status, job.LastError, job.CompletedAt, job.Verification = status, reason, &now, verification
+	message := reason
+	if status == resetRedeemed {
+		message = "Redemption verified"
+		if verification.Recovered {
+			message = "Redemption verified after interruption"
+		}
+	}
+	return m.recordJob(job, status, message)
+}
+
+func (m *resetManager) retryOrFail(ctx context.Context, job resetJob, err error) error {
+	if ctx.Err() != nil {
+		return nil // Leave the processing claim intact for read-only recovery.
+	}
+	if retry := m.now().UTC().Add(resetRetryDelay); resetRetryable(err) && retry.Before(job.CreditExpiresAt.Add(-resetRetrySlack)) {
+		job.Status, job.NextAttemptAt, job.LastError = resetArmed, &retry, err.Error()
+		return m.recordJob(job, "retry", "Retrying in 20 seconds: "+job.LastError)
+	}
+	return m.finish(job, resetFailed, err.Error(), nil)
+}
+
+func (m *resetManager) execute(ctx context.Context, job resetJob) error {
+	// Neither the first POST nor a 401 replay may start after the credit expires.
+	consumeCtx, cancel := context.WithDeadline(ctx, job.CreditExpiresAt)
+	defer cancel()
+	acct, err := m.upstream.findAccount(consumeCtx, job.AccountID)
+	if err != nil {
+		return m.retryOrFail(ctx, job, err)
+	}
+	before, err := m.upstream.inventory(consumeCtx, acct)
+	if err != nil {
+		return m.retryOrFail(ctx, job, err)
+	}
+	if job.ConsumeAccepted {
+		if proof := m.proof(job, before, false); proof != nil {
+			return m.finish(job, resetRedeemed, "", proof)
+		}
+		if _, matches := before.find(job.CreditID); matches == 0 {
+			return m.retryOrFail(ctx, job, resetTransient("consume succeeded but inventory did not confirm a lower count"))
+		}
+	}
+	if reason := before.rejectReason(job.CreditID, job.CreditExpiresAt); reason != "" {
+		return m.finish(job, resetFailed, reason, nil)
+	}
+	switch {
+	case before.AvailableCount == nil || *before.AvailableCount <= 0:
+		return m.retryOrFail(ctx, job, resetTransient("upstream inventory has no usable available count"))
+	case !m.now().Before(job.CreditExpiresAt):
+		return m.finish(job, resetMissed, "target credit expired before redemption could start", nil)
+	}
+	job.BeforeCount = before.AvailableCount
+	if err := m.recordJob(job, "", ""); err != nil {
+		return err
+	}
+	if err := m.upstream.consume(consumeCtx, acct, job); err != nil {
+		return m.retryOrFail(ctx, job, err)
+	}
+	job.ConsumeAccepted = true
+	if err := m.recordJob(job, "", ""); err != nil {
+		return err
+	}
+	var lastErr error = resetTransient("consume succeeded but inventory did not confirm redemption")
+	for _, delay := range m.verify {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		inventory, err := m.upstream.inventory(ctx, acct)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if proof := m.proof(job, inventory, false); proof != nil {
+			return m.finish(job, resetRedeemed, "", proof)
+		}
+	}
+	return m.retryOrFail(ctx, job, lastErr)
+}
+
+func (m *resetManager) proof(job resetJob, inventory resetInventory, recovered bool) *resetVerification {
+	_, matches := inventory.find(job.CreditID)
+	if matches != 0 || job.BeforeCount == nil || inventory.AvailableCount == nil || *inventory.AvailableCount >= *job.BeforeCount {
+		return nil
+	}
+	return &resetVerification{VerifiedAt: m.now().UTC(), AvailableCount: *inventory.AvailableCount, Recovered: recovered}
+}
+
+func (m *resetManager) recoverJob(ctx context.Context, job resetJob) error {
+	message := "redemption was interrupted; inventory did not confirm it, and consume was not replayed"
+	if job.BeforeCount != nil {
+		acct, err := m.upstream.findAccount(ctx, job.AccountID)
+		if err == nil {
+			var inventory resetInventory
+			inventory, err = m.upstream.inventory(ctx, acct)
+			if err == nil {
+				// After expiry, absence is not evidence if no successful POST
+				// was recorded: the credit could have expired unspent.
+				if job.ConsumeAccepted || m.now().Before(job.CreditExpiresAt) {
+					if proof := m.proof(job, inventory, true); proof != nil {
+						return m.finish(job, resetRedeemed, "", proof)
+					}
+				}
+			}
+		}
+		if err != nil {
+			message = "redemption was interrupted; consume was not replayed: " + err.Error()
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return m.finish(job, resetFailed, message, nil)
+}
