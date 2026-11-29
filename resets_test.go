@@ -29,18 +29,20 @@ type resetFixture struct {
 	now    time.Time
 	expiry time.Time
 
-	mu         sync.Mutex
-	credits    map[string][]map[string]any
-	consumes   []resetTestConsume
-	usageCalls int
-	onConsume  func(http.ResponseWriter, *http.Request) bool
-	staleCount bool
+	mu                sync.Mutex
+	credits           map[string][]map[string]any
+	consumes          []resetTestConsume
+	usageCalls        int
+	lastInventoryAuth string
+	onConsume         func(http.ResponseWriter, *http.Request) bool
+	staleCount        bool
 }
 
 type resetTestConsume struct {
 	AccountID       string
 	CreditID        string `json:"credit_id"`
 	RedeemRequestID string `json:"redeem_request_id"`
+	Body            string `json:"-"`
 }
 
 func newResetFixture(t *testing.T, ids ...string) *resetFixture {
@@ -57,6 +59,7 @@ func newResetFixture(t *testing.T, ids ...string) *resetFixture {
 		authFiles = append(authFiles, authFile)
 		f.credits[id] = []map[string]any{{
 			"id": resetTestCredit, "status": "available", "expires_at": f.expiry,
+			"redeem_started_at": nil, "redeemed_at": nil,
 			"title": "Full reset", "profile_image_url": "private-profile-url", "profile_user_id": "private-profile-id", "description": "private-description",
 		}}
 	}
@@ -103,6 +106,7 @@ func (f *resetFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		f.usageCalls++
 		io.WriteString(w, `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":20}},"credits":{"has_credits":true,"unlimited":false,"overage_limit_reached":false,"balance":"48712.7148375000","approx_local_messages":[1,2],"approx_cloud_messages":[3,4]},"rate_limit_reset_credits":{"available_count":1,"applicable_available_count":0}}`)
 	case "/credits":
+		f.lastInventoryAuth = r.Header.Get("Authorization")
 		count := len(credits)
 		if f.staleCount {
 			count = 1
@@ -113,10 +117,12 @@ func (f *resetFixture) upstream(w http.ResponseWriter, r *http.Request) {
 			f.t.Error("incorrect consume method or headers")
 		}
 		var attempt resetTestConsume
-		if err := json.NewDecoder(r.Body).Decode(&attempt); err != nil || attempt.CreditID != resetTestCredit || attempt.RedeemRequestID == "" {
+		body, readErr := io.ReadAll(r.Body)
+		if err := json.Unmarshal(body, &attempt); readErr != nil || err != nil || attempt.CreditID != resetTestCredit || attempt.RedeemRequestID == "" {
 			f.t.Errorf("incorrect consume request: %+v (%v)", attempt, err)
 		}
 		attempt.AccountID = id
+		attempt.Body = string(body)
 		f.consumes = append(f.consumes, attempt)
 		data, err := os.ReadFile(f.m.path)
 		var state resetState
@@ -336,6 +342,7 @@ func TestResetSchedulerProcessingAndAttemptedCannotBeChanged(t *testing.T) {
 		}
 	}
 	assertLocked()
+	job.Attempts = 1
 	if err := f.m.retryOrFail(t.Context(), job, resetTransient("retryable")); err != nil {
 		t.Fatal(err)
 	}
@@ -353,6 +360,7 @@ func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
 				t.Fatal(err)
 			}
 			job.BeforeCount = new(1)
+			job.Attempts = 1
 			if err := f.m.recordJob(job, "", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -456,13 +464,22 @@ func TestResetSchedulerConsume401ForcesRefresh(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer "+fresh {
 			t.Error("consume replay used the wrong token")
 		}
+		if f.lastInventoryAuth != "Bearer "+fresh {
+			t.Error("consume replay was not preceded by inventory with the refreshed token")
+		}
 		return false
 	}
 	armed := f.arm(f.input())
 	f.now = armed.ScheduledFor
 	f.m.tick(t.Context(), f.now)
 	got := f.get().Schedules[0]
-	if consumes := f.consumeCalls(); got.Status != resetRedeemed || got.Attempts != 1 || len(consumes) != 2 || refreshes.Load() != 1 || consumes[0] != consumes[1] {
+	if got.Status != resetProcessing || got.NextAttemptAt == nil || len(f.consumeCalls()) != 1 {
+		t.Fatalf("401 bypassed the backoff or verification: %+v", got)
+	}
+	f.now = *got.NextAttemptAt
+	f.m.tick(t.Context(), f.now)
+	got = f.get().Schedules[0]
+	if consumes := f.consumeCalls(); got.Status != resetRedeemed || got.Attempts != 2 || len(consumes) != 2 || refreshes.Load() != 1 || consumes[0] != consumes[1] {
 		t.Fatalf("consume auth recovery = %+v, calls = %+v, refreshes = %d", got, consumes, refreshes.Load())
 	}
 }
@@ -488,24 +505,28 @@ func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 			f.m.tick(t.Context(), f.now)
 			got := f.get().Schedules[0]
 			if tc.field == "" {
+				if got.Status != resetProcessing || len(f.consumeCalls()) != 1 || !slices.ContainsFunc(f.get().Events, func(e resetEvent) bool { return e.Message == tc.reason }) {
+					t.Fatalf("ambiguous consume failed to retain a safe status and event: %+v", got)
+				}
+			} else if got.Status != resetFailed || !strings.Contains(got.LastError, tc.reason) || len(f.consumeCalls()) != 0 {
+				t.Fatalf("unavailable target was not rejected: %+v", got)
+			}
+			if tc.field == "" {
 				state, err := os.ReadFile(f.m.path)
 				if err != nil || bytes.Contains(state, []byte("sensitive upstream free text")) {
 					t.Fatalf("upstream free text persisted: %v", err)
 				}
 			}
-			if calls := len(f.consumeCalls()); got.Status != resetFailed || !strings.Contains(got.LastError, tc.reason) || (tc.field != "" && calls != 0) || (tc.field == "" && got.LastError != tc.reason) {
-				t.Fatalf("result = %+v, consume calls = %d", got, calls)
-			}
 		})
 	}
 }
 
-func TestResetSchedulerRetriesOnlyExplicitRetryableRejection(t *testing.T) {
+func TestResetSchedulerRetriesOnlyWithFreshUnusedInventory(t *testing.T) {
 	f := newResetFixture(t)
 	f.staleCount = true
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
 		if len(f.consumes) == 1 {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "retry later"})
+			w.WriteHeader(http.StatusTooManyRequests)
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent) // Success, but inventory still lists the credit.
@@ -515,7 +536,7 @@ func TestResetSchedulerRetriesOnlyExplicitRetryableRejection(t *testing.T) {
 	f.now = armed.ScheduledFor
 	f.m.tick(t.Context(), f.now)
 	got := f.get().Schedules[0]
-	if got.Status != resetArmed || got.Attempts != 1 || got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(f.now.Add(resetRetryDelay)) {
+	if got.Status != resetProcessing || got.Attempts != 1 || got.NextAttemptAt == nil || !got.NextAttemptAt.Equal(f.now.Add(resetRetryDelay)) {
 		t.Fatalf("first retry = %+v", got)
 	}
 	f.now = *got.NextAttemptAt
@@ -531,6 +552,63 @@ func TestResetSchedulerRetriesOnlyExplicitRetryableRejection(t *testing.T) {
 	f.m.tick(t.Context(), f.now)
 	if got, calls := f.get().Schedules[0], len(f.consumeCalls()); got.Status != resetRedeemed || calls != 2 {
 		t.Fatalf("should verify without an extra consume: %+v, %d", got, calls)
+	}
+}
+
+func TestResetSchedulerDoesNotRetryWithoutUnusedInventoryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		respond func(*resetFixture, http.ResponseWriter)
+	}{
+		{"429 after spend started", func(f *resetFixture, w http.ResponseWriter) {
+			f.credits[resetTestAccount][0]["redeem_started_at"] = f.now
+			w.WriteHeader(http.StatusTooManyRequests)
+		}},
+		{"truncated 4xx and incomplete inventory evidence", func(f *resetFixture, w http.ResponseWriter) {
+			delete(f.credits[resetTestAccount][0], "redeemed_at")
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"code":`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResetFixture(t)
+			armed := f.arm(f.input())
+			f.mu.Lock()
+			f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
+				tc.respond(f, w)
+				return true
+			}
+			f.mu.Unlock()
+			f.now = armed.ScheduledFor
+			f.m.tick(t.Context(), f.now)
+			f.now = f.now.Add(time.Minute)
+			f.m.tick(t.Context(), f.now)
+			if got := f.get().Schedules[0]; got.Status != resetProcessing || len(f.consumeCalls()) != 1 || got.Attempts != 1 {
+				t.Fatalf("consume replayed without proof: %+v", got)
+			}
+		})
+	}
+}
+
+func TestResetSchedulerRetryCapsAtThreeDispatches(t *testing.T) {
+	f := newResetFixture(t)
+	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	}
+	armed := f.arm(f.input())
+	f.now = armed.ScheduledFor
+	for range 4 {
+		f.m.tick(t.Context(), f.now)
+		job := f.get().Schedules[0]
+		if job.Status != resetProcessing || job.NextAttemptAt == nil {
+			t.Fatalf("expected next verification: %+v", job)
+		}
+		f.now = *job.NextAttemptAt
+	}
+	if calls := f.consumeCalls(); len(calls) != 3 || calls[0] != calls[1] || calls[0] != calls[2] {
+		t.Fatalf("consume did not reuse the byte-identical request body across three attempts: %+v", calls)
 	}
 }
 
@@ -638,6 +716,7 @@ func TestResetSchedulerAmbiguousServerErrorExpiresWithoutReplay(t *testing.T) {
 	f := newResetFixture(t)
 	armed := f.arm(f.input())
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
+		delete(f.credits[resetTestAccount][0], "redeemed_at")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unknown"})
 		return true
 	}

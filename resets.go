@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +29,7 @@ const (
 	resetTerminalLimit = 200
 	resetRetryDelay    = 20 * time.Second
 	resetRetrySlack    = 5 * time.Second
+	resetMaxAttempts   = 3
 	resetMinLead       = 30 * time.Second
 	resetStateVersion  = 2
 )
@@ -72,6 +74,7 @@ type resetJob struct {
 	DispatchedAt    *time.Time `json:"dispatched_at,omitempty"`
 	DispatchAttempt int        `json:"dispatch_attempt,omitempty"`
 	VerifyAttempts  int        `json:"verify_attempts,omitempty"`
+	RetryPending    bool       `json:"retry_pending,omitempty"`
 	BeforeCount     *int       `json:"available_count_before_consume,omitempty"` // legacy pre-POST marker
 	interrupted     bool
 }
@@ -479,7 +482,6 @@ func (m *resetManager) claim(id string, start time.Time) (resetJob, bool, error)
 		return job, false, m.commitLocked(i, job, resetMissed, job.LastError)
 	}
 	job.Status = resetProcessing
-	job.Attempts++
 	kind, message := resetProcessing, "Redemption started"
 	if due.Before(start) {
 		kind = "late"
@@ -521,7 +523,7 @@ func (m *resetManager) retryOrFail(ctx context.Context, job resetJob, err error)
 }
 
 func (m *resetManager) execute(ctx context.Context, job resetJob) error {
-	// Neither the first POST nor a 401 replay may start after the credit expires.
+	// No consume POST may start after the credit expires.
 	consumeCtx, cancel := context.WithDeadline(ctx, job.CreditExpiresAt)
 	defer cancel()
 	acct, err := m.upstream.findAccount(consumeCtx, job.AccountID)
@@ -542,46 +544,73 @@ func (m *resetManager) execute(ctx context.Context, job resetJob) error {
 	if reason := before.rejectReason(job.CreditID, job.CreditExpiresAt); reason != "" {
 		return m.finish(job, resetFailed, reason, nil)
 	}
+	return m.dispatch(consumeCtx, ctx, acct, job)
+}
+
+func (m *resetManager) dispatch(consumeCtx, ctx context.Context, acct resetAccess, job resetJob) error {
 	now := m.now().UTC()
 	if !now.Before(job.CreditExpiresAt) {
+		if job.DispatchedAt != nil {
+			return m.finish(job, resetFailed, "outcome unknown; no further attempts", nil)
+		}
 		return m.finish(job, resetMissed, "target credit expired before redemption could start", nil)
 	}
+	job.Attempts++
 	job.DispatchedAt, job.DispatchAttempt = &now, job.Attempts
+	job.NextAttemptAt, job.RetryPending = nil, false
+	// Keep the original credit and request IDs on every dispatch. The marker
+	// and both IDs are persisted together before sending the request.
 	if err := m.recordJob(job, "", ""); err != nil {
 		return err
 	}
-	outcome, err := m.upstream.consume(consumeCtx, acct, job)
-	if outcome == resetRejected {
-		job.DispatchedAt, job.DispatchAttempt = nil, 0
-		return m.retryOrFail(ctx, job, err)
-	}
+	err := m.upstream.consume(consumeCtx, acct, job)
 	if ctx.Err() != nil {
 		return nil // The dispatch marker survives shutdown for read-only verification.
 	}
-	message := "Consume accepted; verifying inventory without replay"
+	message := "Consume accepted; checking inventory"
 	if err != nil {
-		message = err.Error() + "; verifying inventory without replay"
+		message = err.Error()
+		job.RetryPending = job.Attempts < resetMaxAttempts
+		if response, ok := errors.AsType[resetUpstreamHTTPError](err); ok && response.status == http.StatusUnauthorized {
+			fresh, refreshErr := acct.acct.mgr.forceRefresh(consumeCtx, acct.access.AccessToken)
+			job.RetryPending = job.RetryPending && refreshErr == nil && fresh.AccountID == job.AccountID
+		}
 	}
+	pending := job.RetryPending
+	job.RetryPending = false
 	if err := m.recordJob(job, "verifying", message); err != nil {
 		return err
 	}
-	return m.verifyDispatch(ctx, job)
+	job.RetryPending = pending
+	return m.verifyDispatch(ctx, job, false)
 }
 
-func (m *resetManager) verifyDispatch(ctx context.Context, job resetJob) error {
+func (m *resetManager) verifyDispatch(ctx context.Context, job resetJob, afterBackoff bool) error {
 	if !m.now().Before(job.CreditExpiresAt) {
 		return m.finish(job, resetFailed, "outcome unknown, not retried", nil)
 	}
 	verifyCtx, cancel := context.WithDeadline(ctx, job.CreditExpiresAt)
 	defer cancel()
 	a, err := m.upstream.findAccount(verifyCtx, job.AccountID)
+	var retry bool
 	if err == nil {
 		inv, err := m.upstream.inventory(verifyCtx, a)
 		if err == nil && m.now().Before(job.CreditExpiresAt) {
 			if _, matches := inv.find(job.CreditID); matches == 0 {
+				m.upstream.usageCache.Delete(job.AccountID)
 				return m.finish(job, resetRedeemed, "", &resetVerification{
 					VerifiedAt: m.now().UTC(), AvailableCount: inv.AvailableCount, Recovered: job.interrupted,
 				})
+			}
+			retry = job.RetryPending && !job.interrupted && job.Attempts < resetMaxAttempts && inv.canRetry(job.CreditID, job.CreditExpiresAt)
+			if retry && afterBackoff {
+				// Inventory may have refreshed the token. Never dispatch with a
+				// stale credential or to a replacement account.
+				fresh, err := loadResetAccess(verifyCtx, a.acct)
+				if err == nil && fresh.access.AccountID == job.AccountID {
+					return m.dispatch(verifyCtx, ctx, fresh, job)
+				}
+				retry = false
 			}
 		}
 	}
@@ -592,13 +621,23 @@ func (m *resetManager) verifyDispatch(ctx context.Context, job resetJob) error {
 	if !now.Before(job.CreditExpiresAt) {
 		return m.finish(job, resetFailed, "outcome unknown, not retried", nil)
 	}
+	job.RetryPending = retry
 	backoff := [...]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
-	next := now.Add(backoff[min(job.VerifyAttempts, len(backoff)-1)])
-	if next.After(job.CreditExpiresAt) {
+	delay := backoff[min(job.VerifyAttempts, len(backoff)-1)]
+	if retry {
+		delay = resetRetryDelay * time.Duration(job.Attempts)
+	}
+	next := now.Add(delay)
+	if !next.Before(job.CreditExpiresAt) {
 		next = job.CreditExpiresAt
+		job.RetryPending = false
 	}
 	job.NextAttemptAt, job.VerifyAttempts = &next, job.VerifyAttempts+1
 	job.LastError = "outcome not yet confirmed; checking inventory without replay"
+	if job.RetryPending {
+		job.LastError = "credit still unused; will recheck inventory before retrying"
+		return m.recordJob(job, "retry", job.LastError)
+	}
 	return m.recordJob(job, "", "")
 }
 
@@ -606,5 +645,5 @@ func (m *resetManager) recoverJob(ctx context.Context, job resetJob) error {
 	if job.DispatchedAt == nil {
 		return m.finish(job, resetFailed, "redemption was interrupted before dispatch", nil)
 	}
-	return m.verifyDispatch(ctx, job)
+	return m.verifyDispatch(ctx, job, true)
 }

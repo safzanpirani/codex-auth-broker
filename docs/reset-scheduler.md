@@ -77,17 +77,19 @@ cancel a schedule after processing starts return `409`.
 
 ## Redemption and restart behavior
 
-A schedule starts `armed`. The broker saves the attempt count and a dispatch
-marker before sending consume. If upstream explicitly rejects the request with
-a retryable 4xx error, the broker can retry the same redemption request ID
-after 20 seconds, provided more than 5 seconds would remain before expiry.
+A schedule starts `armed`. Before every consume POST, the broker saves the
+attempt count and dispatch marker with the original credit and redemption
+request IDs. A failed POST is never proof that the credit was not spent.
+The broker retries only before expiry, after backoff, and only if fresh
+inventory confirms that the exact credit is still available and has not
+started redeeming. There are at most three POSTs, all with the same request
+body. After an authentication rejection, token refresh comes before the
+inventory check and any retry.
 
-After a successful response, timeout, connection error, or uncertain upstream
-error, the broker does not send consume again. It checks inventory with
-backoff until the exact credit disappears (`redeemed`) or expires (`failed`,
-outcome unknown). Another schedule for that credit is blocked until expiry.
-If the credit was already redeeming elsewhere at dispatch time, the schedule
-fails without sending consume.
+Without that evidence the broker only checks inventory until the exact credit
+disappears (`redeemed`) or expires (`failed`, outcome unknown). Another schedule
+for that credit is blocked until expiry. If the credit was already redeeming
+elsewhere at dispatch time, the schedule fails without sending consume.
 
 An overdue `armed` schedule runs when the broker comes back if the credit has
 not expired. The event log records the delay. If the credit expired before the

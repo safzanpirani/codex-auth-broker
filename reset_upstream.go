@@ -104,27 +104,19 @@ type resetTransient string
 
 func (e resetTransient) Error() string { return string(e) }
 
-type resetConsumeRejection struct {
+type resetUpstreamHTTPError struct {
 	status  int
 	message string
 }
 
-func (e resetConsumeRejection) Error() string { return e.message }
-
-type resetConsumeOutcome bool
-
-const (
-	resetAmbiguous resetConsumeOutcome = false
-	resetRejected  resetConsumeOutcome = true
-)
+func (e resetUpstreamHTTPError) Error() string { return e.message }
 
 func resetRetryable(err error) bool {
-	_, ok := errors.AsType[resetTransient](err)
-	if ok {
+	if _, ok := errors.AsType[resetTransient](err); ok {
 		return true
 	}
-	rejection, ok := errors.AsType[resetConsumeRejection](err)
-	return ok && rejection.status == http.StatusTooManyRequests
+	response, ok := errors.AsType[resetUpstreamHTTPError](err)
+	return ok && (response.status == http.StatusTooManyRequests || response.status >= 500)
 }
 
 func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endpoint string, body []byte, out any) error {
@@ -141,11 +133,14 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	var canReplay func([]byte) bool
+	var resp *http.Response
 	if method == http.MethodPost {
-		canReplay = isResetErrorBody
+		// Consume must never be automatically replayed. Its caller refreshes
+		// on 401 and checks inventory before authorizing another POST.
+		resp, err = u.client.Do(req)
+	} else {
+		resp, _, err = u.proxy.doWithAuthRecoveryLogged(u.client, a.acct, a.access, req, false)
 	}
-	resp, _, err := u.proxy.doWithAuthRecoveryIf(u.client, a.acct, a.access, req, canReplay, false)
 	if err != nil {
 		return resetTransient("reset upstream request failed")
 	}
@@ -153,20 +148,17 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message := fmt.Sprintf("reset upstream returned HTTP %d", resp.StatusCode)
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
-		code, parsed := resetErrorFields(data)
+		code, _ := resetErrorFields(data)
 		if readErr == nil && code != "" {
 			message += " (" + code + ")"
 		}
-		if method == http.MethodPost && readErr == nil && parsed && resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			return resetConsumeRejection{resp.StatusCode, message}
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-			return resetTransient(message)
-		}
-		return errors.New(message)
+		return resetUpstreamHTTPError{resp.StatusCode, message}
 	}
 	if out == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 32*1024))
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024+1))
+		if err != nil || len(data) > 32*1024 || (len(data) > 0 && !json.Valid(data)) {
+			return resetTransient("consume response was unreadable")
+		}
 		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024+1))
@@ -177,11 +169,6 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 }
 
 var resetErrorCodePattern = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
-
-func isResetErrorBody(body []byte) bool {
-	_, parsed := resetErrorFields(body)
-	return parsed
-}
 
 func resetErrorFields(body []byte) (code string, parsedError bool) {
 	if len(body) > 16*1024 {
@@ -206,22 +193,23 @@ func resetErrorFields(body []byte) (code string, parsedError bool) {
 }
 
 type resetCredit struct {
-	ID                string     `json:"id"`
-	Status            string     `json:"status"`
-	ExpiresAt         time.Time  `json:"expires_at"`
-	Title             string     `json:"title,omitempty"`
-	IsSupportedByPlan *bool      `json:"is_supported_by_plan,omitempty"`
-	RedeemStartedAt   *time.Time `json:"-"`
-	RedeemedAt        *time.Time `json:"-"`
+	ID                        string     `json:"id"`
+	Status                    string     `json:"status"`
+	ExpiresAt                 time.Time  `json:"expires_at"`
+	Title                     string     `json:"title,omitempty"`
+	IsSupportedByPlan         *bool      `json:"is_supported_by_plan,omitempty"`
+	RedeemStartedAt           *time.Time `json:"-"`
+	RedeemedAt                *time.Time `json:"-"`
+	redeemTimesExplicitlyNull bool
 }
 
 func (c *resetCredit) UnmarshalJSON(data []byte) error {
 	type plain resetCredit
 	wire := struct {
 		*plain
-		CreditID        string     `json:"credit_id"`
-		RedeemStartedAt *time.Time `json:"redeem_started_at"`
-		RedeemedAt      *time.Time `json:"redeemed_at"`
+		CreditID        string          `json:"credit_id"`
+		RedeemStartedAt json.RawMessage `json:"redeem_started_at"`
+		RedeemedAt      json.RawMessage `json:"redeemed_at"`
 	}{plain: (*plain)(c)}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -229,7 +217,17 @@ func (c *resetCredit) UnmarshalJSON(data []byte) error {
 	if c.ID == "" {
 		c.ID = wire.CreditID
 	}
-	c.RedeemStartedAt, c.RedeemedAt = wire.RedeemStartedAt, wire.RedeemedAt
+	if len(wire.RedeemStartedAt) > 0 {
+		if err := json.Unmarshal(wire.RedeemStartedAt, &c.RedeemStartedAt); err != nil {
+			return err
+		}
+	}
+	if len(wire.RedeemedAt) > 0 {
+		if err := json.Unmarshal(wire.RedeemedAt, &c.RedeemedAt); err != nil {
+			return err
+		}
+	}
+	c.redeemTimesExplicitlyNull = bytes.Equal(wire.RedeemStartedAt, []byte("null")) && bytes.Equal(wire.RedeemedAt, []byte("null"))
 	return nil
 }
 
@@ -248,6 +246,12 @@ func (inv resetInventory) find(id string) (resetCredit, int) {
 		}
 	}
 	return target, matches
+}
+
+func (inv resetInventory) canRetry(id string, expiry time.Time) bool {
+	credit, matches := inv.find(id)
+	return matches == 1 && credit.Status == "available" && credit.redeemTimesExplicitlyNull && credit.ExpiresAt.Equal(expiry) &&
+		(credit.IsSupportedByPlan == nil || *credit.IsSupportedByPlan)
 }
 
 func (inv resetInventory) rejectReason(id string, expiry time.Time) string {
@@ -290,22 +294,15 @@ func (u *resetUpstream) inventory(ctx context.Context, a resetAccess) (resetInve
 	return wire.resetInventory, nil
 }
 
-func (u *resetUpstream) consume(ctx context.Context, a resetAccess, job resetJob) (resetConsumeOutcome, error) {
+func (u *resetUpstream) consume(ctx context.Context, a resetAccess, job resetJob) error {
 	body, err := json.Marshal(struct {
 		CreditID        string `json:"credit_id"`
 		RedeemRequestID string `json:"redeem_request_id"`
 	}{job.CreditID, job.RedeemRequestID})
 	if err != nil {
-		return resetAmbiguous, err
+		return err
 	}
-	if err := u.request(ctx, a, http.MethodPost, u.creditsURL+"/consume", body, nil); err != nil {
-		if _, rejected := errors.AsType[resetConsumeRejection](err); rejected {
-			return resetRejected, err
-		}
-		return resetAmbiguous, err
-	}
-	u.usageCache.Delete(job.AccountID)
-	return resetAmbiguous, nil
+	return u.request(ctx, a, http.MethodPost, u.creditsURL+"/consume", body, nil)
 }
 
 type resetUsageWindow struct {
