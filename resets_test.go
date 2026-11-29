@@ -536,7 +536,7 @@ func TestResetSchedulerRetriesOnlyWithFreshUnusedInventory(t *testing.T) {
 	f.staleCount = true
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
 		if len(f.consumes) == 1 {
-			w.WriteHeader(http.StatusTooManyRequests)
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limited"})
 			return true
 		}
 		w.WriteHeader(http.StatusNoContent) // Success, but inventory still lists the credit.
@@ -574,8 +574,7 @@ func TestResetSchedulerDoesNotRetryWithoutUnusedInventoryEvidence(t *testing.T) 
 			f.credits[resetTestAccount][0]["redeem_started_at"] = f.now
 			w.WriteHeader(http.StatusTooManyRequests)
 		}},
-		{"truncated 4xx and incomplete inventory evidence", func(f *resetFixture, w http.ResponseWriter) {
-			delete(f.credits[resetTestAccount][0], "redeemed_at")
+		{"truncated 4xx despite untouched inventory", func(f *resetFixture, w http.ResponseWriter) {
 			w.Header().Set("Content-Length", "1024")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"code":`)
@@ -726,7 +725,6 @@ func TestResetSchedulerAmbiguousServerErrorExpiresWithoutReplay(t *testing.T) {
 	f := newResetFixture(t)
 	armed := f.arm(f.input())
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
-		delete(f.credits[resetTestAccount][0], "redeemed_at")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unknown"})
 		return true
 	}
@@ -770,6 +768,48 @@ func TestResetSchedulerTimeoutAfterSpendDoesNotReplay(t *testing.T) {
 	}
 	if calls := len(f.consumeCalls()); got.Status != resetRedeemed || got.Verification == nil || calls != 1 {
 		t.Fatalf("timed-out dispatch = %+v, consume calls = %d", got, calls)
+	}
+}
+
+func TestResetSchedulerDoesNotReplayAcceptedOrTimedOutDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		respond func(http.ResponseWriter, *http.Request) bool
+	}{
+		{"truncated accepted body", func(w http.ResponseWriter, _ *http.Request) bool {
+			w.Header().Set("Content-Length", "1024")
+			w.WriteHeader(http.StatusOK)
+			io.WriteString(w, `{"partial":`)
+			return true
+		}},
+		{"timeout with untouched inventory", func(_ http.ResponseWriter, r *http.Request) bool {
+			<-r.Context().Done()
+			return true
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResetFixture(t)
+			armed := f.arm(f.input())
+			f.mu.Lock()
+			f.onConsume = tc.respond
+			f.mu.Unlock()
+			f.m.upstream.client.Timeout = 100 * time.Millisecond
+			f.now = armed.ScheduledFor
+			f.m.tick(t.Context(), f.now)
+			f.now = f.now.Add(time.Minute)
+			f.m.tick(t.Context(), f.now)
+			if job := f.get().Schedules[0]; job.Status != resetProcessing || job.Attempts != 1 || len(f.consumeCalls()) != 1 {
+				t.Fatalf("attempt was replayed or not verified: %+v", job)
+			}
+			f.mu.Lock()
+			f.credits[resetTestAccount] = []map[string]any{}
+			f.mu.Unlock()
+			f.now = f.now.Add(time.Minute)
+			f.m.tick(t.Context(), f.now)
+			if job := f.get().Schedules[0]; job.Status != resetRedeemed || len(f.consumeCalls()) != 1 {
+				t.Fatalf("read-only verification did not complete: %+v", job)
+			}
+		})
 	}
 }
 

@@ -598,10 +598,12 @@ func (m *resetManager) dispatch(consumeCtx, ctx context.Context, acct resetAcces
 	message := "Consume accepted; checking inventory"
 	if err != nil {
 		message = err.Error()
-		job.RetryPending = job.Attempts < resetMaxAttempts
-		if response, ok := errors.AsType[resetUpstreamHTTPError](err); ok && response.status == http.StatusUnauthorized {
-			fresh, refreshErr := acct.acct.mgr.forceRefresh(consumeCtx, acct.access.AccessToken)
-			job.RetryPending = job.RetryPending && refreshErr == nil && fresh.AccountID == job.AccountID
+		if response, ok := errors.AsType[resetUpstreamHTTPError](err); ok {
+			job.RetryPending = job.Attempts < resetMaxAttempts && response.bodyComplete && response.status >= 400 && response.status < 500 && response.status != http.StatusUnauthorized
+			if response.status == http.StatusUnauthorized && response.bodyComplete && job.Attempts < resetMaxAttempts {
+				fresh, refreshErr := acct.acct.mgr.forceRefresh(consumeCtx, acct.access.AccessToken)
+				job.RetryPending = refreshErr == nil && fresh.AccountID == job.AccountID
+			}
 		}
 	}
 	pending := job.RetryPending

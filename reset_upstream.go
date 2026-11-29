@@ -104,8 +104,9 @@ type resetTransient string
 func (e resetTransient) Error() string { return string(e) }
 
 type resetUpstreamHTTPError struct {
-	status  int
-	message string
+	status       int
+	message      string
+	bodyComplete bool
 }
 
 func (e resetUpstreamHTTPError) Error() string { return e.message }
@@ -134,8 +135,7 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	}
 	var resp *http.Response
 	if method == http.MethodPost {
-		// Consume must never be automatically replayed. Its caller refreshes
-		// on 401 and checks inventory before authorizing another POST.
+		// Consume must never be automatically replayed.
 		resp, err = u.client.Do(req)
 	} else {
 		resp, _, err = u.proxy.doWithAuthRecoveryLogged(u.client, a.acct, a.access, req, false)
@@ -147,16 +147,15 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		label := "upstream_error"
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
-		if readErr == nil {
+		complete := readErr == nil && len(data) <= 16*1024
+		if complete {
 			label = resetErrorLabel(data)
 		}
-		return resetUpstreamHTTPError{resp.StatusCode, fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label)}
+		return resetUpstreamHTTPError{resp.StatusCode, fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label), complete}
 	}
 	if out == nil {
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024+1))
-		if err != nil || len(data) > 32*1024 || (len(data) > 0 && !json.Valid(data)) {
-			return resetTransient("consume response was unreadable")
-		}
+		// Headers alone establish acceptance. A broken or stalled body must
+		// not delay verification or make the POST eligible for replay.
 		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024+1))
