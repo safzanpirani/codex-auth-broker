@@ -133,6 +133,20 @@ the dashboard requires an admin key: open
 for an HttpOnly cookie and redirects), or enter the key in the dashboard's key
 field (kept in browser session storage and sent as a bearer token).
 
+## Codex reset credits
+
+Enable the optional **Resets** panel with `codex-auth-broker serve --reset-scheduler`
+or set `CODEX_AUTH_BROKER_RESET_SCHEDULER=1`. It schedules redemption of a
+specific rate-limit reset credit, 15 minutes before expiry by default or at a
+time you choose. It works with a single account or an `--auth-files` pool.
+
+**Only the broker that owns an account's tokens may run its scheduler.** Shut
+down any other scheduler for those accounts before enabling this one; running
+two can cause duplicate redemption attempts. Schedules are saved in
+`reset-schedules.json` beside the first auth file unless you set
+`--reset-state-file`. See [Reset scheduler](docs/reset-scheduler.md) for restart
+behavior and the dashboard API.
+
 ## Verify
 
 Health:

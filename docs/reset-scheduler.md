@@ -1,0 +1,88 @@
+# Codex reset scheduler
+
+The broker can schedule a one-time redemption of a specific ChatGPT Codex
+rate-limit reset credit. It is off by default. To enable it, add
+`--reset-scheduler` to `serve` or set `CODEX_AUTH_BROKER_RESET_SCHEDULER=1`.
+Both `--auth-file` and `--auth-files` pools are supported.
+
+**Run only one scheduler per ChatGPT account.** Enable it only on the broker
+that owns that account's tokens. Stop any standalone scheduler for the same
+accounts first. Two schedulers can send duplicate redemption attempts.
+
+The broker stores schedules and the last 100 events in `reset-schedules.json`
+beside the first auth file. Set `--reset-state-file` to use a different path.
+Keep that file private: it contains the full account and credit IDs, but no
+OAuth tokens. Keep the same state file when restarting or moving the broker.
+
+## Dashboard
+
+Open `/dashboard` and find **Resets**. Credits show their local expiry time and
+a countdown. Choose **Redeem 15 min before expiry**, edit the offset, or choose
+**Custom time**. Confirm the exact target and time before arming. Unattempted
+schedules can be moved or cancelled. The panel shows recent results and any
+failure reason.
+
+The regular usage display shows the Codex credit balance when the upstream
+provides it, even if the scheduler is off. This balance is separate from reset
+credit inventory. The Resets panel also shows the upstream count usable now;
+that count does not prevent scheduling a credit for a future time.
+
+## API
+
+All routes return `404` when the scheduler is off. They use the dashboard's
+admin authentication: send `Authorization: Bearer <admin key>` when keys are
+configured, or use the browser's dashboard cookie. Every `POST` also requires
+`X-Reset-Scheduler: dashboard-v1`. Send JSON as `application/json`; timestamps
+must be RFC 3339, including a timezone.
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `GET /dashboard/api/resets` | — | `200` with `enabled`, `accounts`, `schedules`, `events` |
+| `POST /dashboard/api/resets/schedules` | `credit_id`, `expires_at`, and one of `offset_minutes` or `scheduled_for` | `201` with `{ "schedule": … }` |
+| `POST /dashboard/api/resets/schedules/{id}/cancel` | No body needed | `200` with `{ "schedule": … }` |
+| `POST /dashboard/api/resets/schedules/{id}/reschedule` | `scheduled_for` | `200` with `{ "schedule": … }` |
+
+An account row contains its last six ID characters (`account_id_hint`),
+`plan_type`, `available_count`, inventory `credits`, and `rate_limit` usage
+windows. Each inventory entry gives the ID, status, expiry, and title and plan
+support when reported upstream. `codex_credits` contains upstream balance data
+when available (a numeric `balance`, flags, and approximate message ranges).
+The optional `rate_limit_reset_credits` summary contains `available_count`
+and `applicable_available_count` when reported. Unavailable upstream data is
+reported per account without hiding stored schedules. Events are newest first.
+
+For example, the following schedules an exact inventory credit 15 minutes
+before expiry. Supply `account_id_hint` when an ID and expiry match multiple
+accounts in a pool:
+
+```json
+{
+  "credit_id": "example-reset-credit",
+  "expires_at": "2030-01-01T12:00:00Z",
+  "account_id_hint": "123456",
+  "offset_minutes": 15
+}
+```
+
+The credit must still be available, supported by the account's plan, and match
+its live expiry. The schedule must be in the future and more than 30 seconds
+before expiry. Offsets range from 1 to 1440 minutes. A credit can have one
+active schedule per account. Duplicate schedules and attempts to move or
+cancel a schedule after processing starts return `409`.
+
+## Redemption and restart behavior
+
+A schedule starts `armed`. The broker persists `processing` and the attempt
+count before sending a consume request. It records `redeemed` only after
+verification shows the credit is absent and the available count fell. If a
+credit has already started redeeming elsewhere, the schedule fails without
+sending consume. Retryable failures retry the exact credit with the same
+redemption request ID after 20 seconds, only if at least 5 seconds would
+remain before expiry.
+
+An overdue `armed` schedule runs when the broker comes back if the credit has
+not expired. The event log records the delay. If the credit expired before the
+broker could begin, the schedule is `missed`. An interrupted `processing`
+schedule is never replayed on startup. The broker checks the original
+account's inventory and either records a verified redemption or marks it
+`failed` with the reason. A `cancelled` schedule never runs.
