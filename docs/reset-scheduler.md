@@ -9,7 +9,8 @@ Both `--auth-file` and `--auth-files` pools are supported.
 that owns that account's tokens. Stop any standalone scheduler for the same
 accounts first. Two schedulers can send duplicate redemption attempts.
 
-The broker stores schedules and the last 100 events in `reset-schedules.json`
+The broker stores active schedules, unexpired dispatch markers, the newest
+200 terminal schedules, and the last 500 events in `reset-schedules.json`
 beside the first auth file. Set `--reset-state-file` to use a different path.
 Keep that file private: it contains the full account and credit IDs, but no
 OAuth tokens. Keep the same state file when restarting or moving the broker.

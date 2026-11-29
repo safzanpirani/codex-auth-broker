@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -731,5 +732,41 @@ func TestResetSchedulerRenameSurvivesDirectorySyncError(t *testing.T) {
 	}
 	if duplicate := f.post("/schedules", f.input()); duplicate.Code != http.StatusConflict {
 		t.Fatalf("saved schedule was not protected: %d %s", duplicate.Code, duplicate.Body)
+	}
+}
+
+func TestResetSchedulerBoundsHistoryWithoutLosingDispatchMarkers(t *testing.T) {
+	f := newResetFixture(t)
+	active := f.arm(f.input())
+	for i := range resetTerminalLimit + 3 {
+		job := f.m.state.Schedules[0]
+		job.ID, job.CreditID = "history-"+strconv.Itoa(i), "spent-"+strconv.Itoa(i)
+		job.Status, job.CompletedAt = resetRedeemed, new(f.now.Add(-time.Duration(i+1)*time.Minute))
+		if i == resetTerminalLimit+2 {
+			job.DispatchedAt, job.DispatchAttempt = new(f.now.Add(-time.Hour)), 1
+		}
+		f.m.state.Schedules = append(f.m.state.Schedules, job)
+	}
+	for i := range resetEventLimit + 3 {
+		f.m.state.Events = append(f.m.state.Events, resetEvent{Kind: "armed", Message: strconv.Itoa(i)})
+	}
+	if err := f.m.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	jobs, events := f.m.snapshot()
+	if len(jobs) != resetTerminalLimit+2 || jobs[0].ID != active.ID || jobs[resetTerminalLimit].ID != "history-199" || jobs[len(jobs)-1].ID != "history-202" {
+		t.Fatalf("pruned wrong jobs: %d remain", len(jobs))
+	}
+	if len(events) != resetEventLimit || events[0].Message != "502" || events[len(events)-1].Message != "3" {
+		t.Fatalf("pruned wrong events: %d remain", len(events))
+	}
+	f.now = f.expiry
+	if _, err := f.m.change(active.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	jobs, events = f.m.snapshot()
+	if len(jobs) != resetTerminalLimit || jobs[len(jobs)-1].ID != "history-198" || len(events) != resetEventLimit || events[0].Kind != resetCancelled {
+		t.Fatalf("expired dispatch marker was not pruned: %d jobs, %d events", len(jobs), len(events))
 	}
 }

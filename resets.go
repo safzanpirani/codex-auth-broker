@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,11 +24,12 @@ const (
 	resetMissed     = "missed"
 	resetCancelled  = "cancelled"
 
-	resetEventLimit   = 100
-	resetRetryDelay   = 20 * time.Second
-	resetRetrySlack   = 5 * time.Second
-	resetMinLead      = 30 * time.Second
-	resetStateVersion = 2
+	resetEventLimit    = 500
+	resetTerminalLimit = 200
+	resetRetryDelay    = 20 * time.Second
+	resetRetrySlack    = 5 * time.Second
+	resetMinLead       = 30 * time.Second
+	resetStateVersion  = 2
 )
 
 var (
@@ -86,6 +89,13 @@ func (job resetJob) dueAt() time.Time {
 		return *job.NextAttemptAt
 	}
 	return job.ScheduledFor
+}
+
+func (job resetJob) terminalAt() time.Time {
+	if job.CompletedAt != nil {
+		return *job.CompletedAt
+	}
+	return job.UpdatedAt
 }
 
 type resetEvent struct {
@@ -177,9 +187,7 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 		job.AccountHandle = resetAccountHandle(job.AccountID)
 		m.state.Schedules[i] = job
 	}
-	if len(m.state.Events) > resetEventLimit {
-		m.state.Events = m.state.Events[len(m.state.Events)-resetEventLimit:]
-	}
+	pruned := m.pruneHistoryLocked(m.now())
 	if legacy {
 		for i := range m.state.Events {
 			switch m.state.Events[i].Kind {
@@ -188,8 +196,10 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 			}
 		}
 		m.state.Version = resetStateVersion
+	}
+	if legacy || pruned {
 		if err := m.saveLocked(); err != nil {
-			return nil, fmt.Errorf("redact legacy reset state: %w", err)
+			return nil, fmt.Errorf("update reset state history: %w", err)
 		}
 	}
 	return m, nil
@@ -242,10 +252,8 @@ func (m *resetManager) commitLocked(index int, job resetJob, kind, message strin
 	}
 	if kind != "" {
 		m.state.Events = append(priorEvents, resetEvent{job.UpdatedAt, kind, message, job.ID})
-		if len(m.state.Events) > resetEventLimit {
-			m.state.Events = m.state.Events[1:]
-		}
 	}
+	m.pruneHistoryLocked(job.UpdatedAt)
 	if err := m.saveLocked(); err != nil {
 		if errors.Is(err, errResetDurability) {
 			// Rename installed the new state. Keep memory matching the visible
@@ -259,6 +267,54 @@ func (m *resetManager) commitLocked(index int, job resetJob, kind, message strin
 		return fmt.Errorf("save reset state: %w", err)
 	}
 	return nil
+}
+
+func (m *resetManager) pruneHistoryLocked(now time.Time) bool {
+	changed := false
+	if n := len(m.state.Events) - resetEventLimit; n > 0 {
+		m.state.Events = m.state.Events[n:]
+		changed = true
+	}
+	jobs := m.state.Schedules
+	terminal := 0
+	for _, job := range jobs {
+		if !job.active() {
+			terminal++
+		}
+	}
+	if terminal <= resetTerminalLimit {
+		return changed
+	}
+	indices := make([]int, 0, terminal)
+	for i, job := range jobs {
+		if !job.active() {
+			indices = append(indices, i)
+		}
+	}
+	slices.SortFunc(indices, func(a, b int) int {
+		if order := jobs[b].terminalAt().Compare(jobs[a].terminalAt()); order != 0 {
+			return order
+		}
+		return cmp.Compare(b, a)
+	})
+	drop := indices[resetTerminalLimit:]
+	drop = slices.DeleteFunc(drop, func(i int) bool { return jobs[i].holdsDispatch(now) })
+	if len(drop) == 0 {
+		return changed
+	}
+	slices.Sort(drop)
+	// Preserve display order. Do not rewrite the old backing array: it is
+	// still needed if persistence fails before the atomic rename.
+	kept := make([]resetJob, 0, len(jobs)-len(drop))
+	for i, job := range jobs {
+		if len(drop) > 0 && i == drop[0] {
+			drop = drop[1:]
+			continue
+		}
+		kept = append(kept, job)
+	}
+	m.state.Schedules = kept
+	return true
 }
 
 func (m *resetManager) snapshot() ([]resetSchedule, []resetEvent) {
