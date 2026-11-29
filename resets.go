@@ -35,11 +35,12 @@ const (
 )
 
 var (
-	errResetNotFound   = errors.New("schedule not found")
-	errResetActive     = errors.New("this credit already has an active schedule")
-	errResetDispatched = errors.New("this credit already has an unexpired dispatch; it will not be retried")
-	errResetLocked     = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
-	errResetDurability = errors.New("reset change was saved but its durability is uncertain")
+	errResetNotFound     = errors.New("schedule not found")
+	errResetActive       = errors.New("this credit already has an active schedule")
+	errResetDispatched   = errors.New("this credit already has an unexpired dispatch; it will not be retried")
+	errResetLocked       = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
+	errResetDurability   = errors.New("reset change was saved but its durability is uncertain")
+	errResetStateVersion = errors.New("unsupported reset state version")
 )
 
 type resetSchedule struct {
@@ -75,7 +76,6 @@ type resetJob struct {
 	DispatchAttempt int        `json:"dispatch_attempt,omitempty"`
 	VerifyAttempts  int        `json:"verify_attempts,omitempty"`
 	RetryPending    bool       `json:"retry_pending,omitempty"`
-	BeforeCount     *int       `json:"available_count_before_consume,omitempty"` // legacy pre-POST marker
 	interrupted     bool
 }
 
@@ -153,24 +153,14 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 	if err := json.Unmarshal(data, &m.state); err != nil {
 		return nil, fmt.Errorf("decode reset state: %w", err)
 	}
-	legacy := m.state.Version == 1
-	if !legacy && m.state.Version != resetStateVersion {
-		return nil, errors.New("unsupported reset state version")
+	if m.state.Version != resetStateVersion {
+		return nil, fmt.Errorf("%w: found %d, expected %d", errResetStateVersion, m.state.Version, resetStateVersion)
 	}
 	ids := make(map[string]bool)
 	active := make(map[[2]string]bool)
 	for i, job := range m.state.Schedules {
-		if legacy && job.LastError != "" {
-			job.LastError = "Previous error details were not retained"
-		}
-		if job.active() && job.BeforeCount != nil && job.DispatchedAt == nil {
-			// Older state journaled a baseline before sending consume. Both a
-			// processing job and an armed retry with that baseline are unsafe to replay.
-			job.DispatchedAt, job.DispatchAttempt = &job.UpdatedAt, job.Attempts
-			job.BeforeCount = nil
-		}
 		if job.active() && job.DispatchedAt != nil {
-			job.Status, job.interrupted = resetProcessing, true
+			job.Status, job.interrupted, job.RetryPending = resetProcessing, true, false
 		}
 		switch job.Status {
 		case resetArmed, resetProcessing, resetRedeemed, resetFailed, resetMissed, resetCancelled:
@@ -179,7 +169,10 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 		}
 		key := [2]string{job.AccountID, job.CreditID}
 		if job.ID == "" || ids[job.ID] || job.AccountID == "" || job.CreditID == "" || job.RedeemRequestID == "" ||
-			job.ScheduledFor.IsZero() || !job.ScheduledFor.Before(job.CreditExpiresAt) || (job.active() && active[key]) {
+			job.ScheduledFor.IsZero() || !job.ScheduledFor.Before(job.CreditExpiresAt) || (job.active() && active[key]) ||
+			job.Attempts < 0 || job.Attempts > resetMaxAttempts || job.VerifyAttempts < 0 ||
+			(job.DispatchedAt == nil && job.DispatchAttempt != 0) ||
+			(job.DispatchedAt != nil && (job.Attempts == 0 || job.DispatchAttempt != job.Attempts)) {
 			return nil, fmt.Errorf("reset state schedule %d is invalid or duplicated", i+1)
 		}
 		ids[job.ID] = true
@@ -190,17 +183,7 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 		job.AccountHandle = resetAccountHandle(job.AccountID)
 		m.state.Schedules[i] = job
 	}
-	pruned := m.pruneHistoryLocked(m.now())
-	if legacy {
-		for i := range m.state.Events {
-			switch m.state.Events[i].Kind {
-			case "retry", "verifying", resetFailed:
-				m.state.Events[i].Message = "Previous event details were not retained"
-			}
-		}
-		m.state.Version = resetStateVersion
-	}
-	if legacy || pruned {
+	if m.pruneHistoryLocked(m.now()) {
 		if err := m.saveLocked(); err != nil {
 			return nil, fmt.Errorf("update reset state history: %w", err)
 		}

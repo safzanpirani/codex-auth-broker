@@ -159,11 +159,10 @@ func runServe(args []string) error {
 		limiter: newConcurrencyLimiter(cfg.maxConcurrent, defaultQueueWait),
 		keys:    keys,
 	}
-	if cfg.resetScheduler {
-		proxy.resets, err = newResetManager(cfg.resetStateFile, newResetUpstream(proxy, defaultResetCreditsURL))
-		if err != nil {
-			return err
-		}
+	if err := proxy.configureResetScheduler(); err != nil {
+		return err
+	}
+	if proxy.resets != nil {
 		defer proxy.resets.close()
 	}
 
@@ -219,6 +218,19 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	return serveHTTP(stop, server, listener, cfg.shutdownTimeout)
+}
+
+func (p *responsesProxy) configureResetScheduler() error {
+	if !p.cfg.resetScheduler {
+		return nil
+	}
+	m, err := newResetManager(p.cfg.resetStateFile, newResetUpstream(p, defaultResetCreditsURL))
+	if errors.Is(err, errResetStateVersion) {
+		log.Printf("reset scheduler disabled: %v", err)
+		return nil
+	}
+	p.resets = m
+	return err
 }
 
 func newServerMux(proxy *responsesProxy) *http.ServeMux {

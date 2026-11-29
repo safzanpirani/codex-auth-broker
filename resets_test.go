@@ -349,7 +349,7 @@ func TestResetSchedulerProcessingAndAttemptedCannotBeChanged(t *testing.T) {
 	assertLocked()
 }
 
-func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
+func TestResetSchedulerRestartsNativeV2DispatchWithoutReplaying(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{{"present", resetProcessing}, {"gone", resetRedeemed}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResetFixture(t)
@@ -359,8 +359,8 @@ func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			job.BeforeCount = new(1)
-			job.Attempts = 1
+			job.Attempts, job.DispatchAttempt, job.DispatchedAt = 1, 1, new(f.now)
+			job.RetryPending = true // Authorization to retry must not survive restart.
 			if err := f.m.recordJob(job, "", ""); err != nil {
 				t.Fatal(err)
 			}
@@ -371,6 +371,10 @@ func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
 			}
 			f.restart()
 			f.m.tick(t.Context(), f.now)
+			if tc.name == "present" {
+				f.now = f.now.Add(time.Minute)
+				f.m.tick(t.Context(), f.now)
+			}
 			got := f.get().Schedules[0]
 			if calls := len(f.consumeCalls()); got.Status != tc.want || got.Attempts != 1 || calls != 0 {
 				t.Fatalf("recovered job = %+v, consume calls = %d", got, calls)
@@ -764,12 +768,31 @@ func TestResetSchedulerTimeoutAfterSpendDoesNotReplay(t *testing.T) {
 }
 
 func TestResetSchedulerRejectsBadStateVersion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "schedules.json")
-	if err := os.WriteFile(path, []byte(`{"version":99}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := newResetManager(path, nil); err == nil {
-		t.Fatal("unsupported state version was accepted")
+	for _, version := range []string{"1", "99"} {
+		t.Run(version, func(t *testing.T) {
+			f := newResetFixture(t)
+			f.m.close()
+			data := []byte(`{"version":` + version + `}`)
+			if err := os.WriteFile(f.m.path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if m, err := newResetManager(f.m.path, nil); m != nil || !errors.Is(err, errResetStateVersion) {
+				t.Fatalf("unsupported version accepted: %v", err)
+			}
+			f.proxy.resets = nil
+			f.proxy.cfg.resetScheduler, f.proxy.cfg.resetStateFile = true, f.m.path
+			if err := f.proxy.configureResetScheduler(); err != nil || f.proxy.resets != nil {
+				t.Fatalf("bad state should disable only the scheduler: %v", err)
+			}
+			health := httptest.NewRecorder()
+			f.mux.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			if w := f.request(http.MethodGet, "", f.proxy.cfg.apiKey, "", nil); w.Code != http.StatusNotFound || health.Code != http.StatusOK {
+				t.Fatalf("scheduler = %d, broker health = %d", w.Code, health.Code)
+			}
+			if got, err := os.ReadFile(f.m.path); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("incompatible state was changed: %v", err)
+			}
+		})
 	}
 }
 
@@ -839,6 +862,7 @@ func TestResetSchedulerBoundsHistoryWithoutLosingDispatchMarkers(t *testing.T) {
 		job.Status, job.CompletedAt = resetRedeemed, new(f.now.Add(-time.Duration(i+1)*time.Minute))
 		if i == resetTerminalLimit+2 {
 			job.DispatchedAt, job.DispatchAttempt = new(f.now.Add(-time.Hour)), 1
+			job.Attempts = 1
 		}
 		f.m.state.Schedules = append(f.m.state.Schedules, job)
 	}
