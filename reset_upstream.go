@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,11 @@ func newResetUpstream(proxy *responsesProxy, creditsURL string) *resetUpstream {
 
 func resetAccountHint(id string) string {
 	return id[max(0, len(id)-6):]
+}
+
+func resetAccountHandle(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(digest[:16])
 }
 
 func loadResetAccess(ctx context.Context, acct *account) (resetAccess, error) {

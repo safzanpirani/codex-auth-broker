@@ -250,24 +250,33 @@ func TestResetSchedulerArmFireRedeem(t *testing.T) {
 }
 
 func TestResetSchedulerPoolAndOneActiveSchedule(t *testing.T) {
-	f := newResetFixture(t, resetTestAccount, "fake-other-account-654321")
+	const other = "fake-other-account-123456" // Same display hint, distinct opaque handle.
+	f := newResetFixture(t, resetTestAccount, other)
 	in := f.input()
-	if w := f.post("/schedules", in); w.Code != http.StatusBadRequest {
-		t.Fatalf("ambiguous credit accepted: %d %s", w.Code, w.Body)
+	accounts := f.get().Accounts
+	if len(accounts) != 2 || accounts[0].AccountIDHint != accounts[1].AccountIDHint || accounts[0].AccountHandle == accounts[1].AccountHandle || accounts[0].AccountHandle == "" || accounts[1].AccountHandle == "" {
+		t.Fatalf("pooled identities: %+v", accounts)
 	}
-	in.AccountIDHint = "654321"
+	if w := f.post("/schedules", in); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing handle accepted: %d %s", w.Code, w.Body)
+	}
+	in.AccountHandle = "123456"
+	if w := f.post("/schedules", in); w.Code != http.StatusBadRequest {
+		t.Fatalf("display hint accepted as a handle: %d %s", w.Code, w.Body)
+	}
+	in.AccountHandle = accounts[1].AccountHandle
 	second := f.arm(in)
 	if duplicate := f.post("/schedules", in); duplicate.Code != http.StatusConflict {
 		t.Fatalf("duplicate arm = %d: %s", duplicate.Code, duplicate.Body)
 	}
-	in.AccountIDHint = "123456"
+	in.AccountHandle = accounts[0].AccountHandle
 	first := f.arm(in)
-	if first.ID == second.ID || first.AccountIDHint == second.AccountIDHint {
+	if first.ID == second.ID || first.AccountHandle != accounts[0].AccountHandle || second.AccountHandle != accounts[1].AccountHandle {
 		t.Fatalf("same credit ID was not scoped by account: %+v %+v", first, second)
 	}
 	f.now = second.ScheduledFor
 	f.m.tick(t.Context(), f.now)
-	if consumes := f.consumeCalls(); len(consumes) != 2 || consumes[0].AccountID != "fake-other-account-654321" || consumes[1].AccountID != resetTestAccount {
+	if consumes := f.consumeCalls(); len(consumes) != 2 || consumes[0].AccountID != other || consumes[1].AccountID != resetTestAccount {
 		t.Fatalf("consumed on wrong account(s): %+v", consumes)
 	}
 }

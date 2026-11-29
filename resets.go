@@ -38,6 +38,7 @@ var (
 type resetSchedule struct {
 	ID              string             `json:"id"`
 	AccountIDHint   string             `json:"account_id_hint"`
+	AccountHandle   string             `json:"account_handle"`
 	CreditID        string             `json:"credit_id"`
 	CreditExpiresAt time.Time          `json:"credit_expires_at"`
 	ScheduledFor    time.Time          `json:"scheduled_for"`
@@ -165,6 +166,7 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 			active[key] = true
 		}
 		job.AccountIDHint = resetAccountHint(job.AccountID)
+		job.AccountHandle = resetAccountHandle(job.AccountID)
 		m.state.Schedules[i] = job
 	}
 	if len(m.state.Events) > resetEventLimit {
@@ -284,6 +286,7 @@ func (m *resetManager) arm(accountID, creditID string, expiry, when time.Time) (
 		AccountID: accountID, RedeemRequestID: newResetID(),
 		resetSchedule: resetSchedule{
 			ID: newResetID(), AccountIDHint: resetAccountHint(accountID), CreditID: creditID,
+			AccountHandle:   resetAccountHandle(accountID),
 			CreditExpiresAt: expiry.UTC(), ScheduledFor: when.UTC(), Status: resetArmed,
 			CreatedAt: now, UpdatedAt: now, OffsetMinutes: resetOffset(expiry, when),
 		},

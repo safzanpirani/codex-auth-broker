@@ -203,8 +203,8 @@ test('reset controls identify the account, confirm, and send dashboard credentia
   const ui = dashboard({ resets: true });
   const credit = { id: 'fake-credit-id', status: 'available', expires_at: '2030-01-01T12:00:00Z', title: 'Full reset' };
   ui.requests.find(request => request.url === '/dashboard/api/resets').respond({
-    enabled: true, accounts: [{ account_id_hint: '123456', credits: [credit], rate_limit_reset_credits: { available_count: 1, applicable_available_count: 0 }, codex_credits: { balance: 42 } }],
-    schedules: [{ id: 'fake-attempted', credit_id: 'fake-other', account_id_hint: '123456', status: 'armed', attempts: 1 }],
+    enabled: true, accounts: [{ account_id_hint: '123456', account_handle: 'fake-handle', credits: [credit], rate_limit_reset_credits: { available_count: 1, applicable_available_count: 0 }, codex_credits: { balance: 42 } }],
+    schedules: [{ id: 'fake-attempted', credit_id: 'fake-other', account_id_hint: '123456', account_handle: 'fake-handle', status: 'armed', attempts: 1 }],
   });
   await settled();
   assert.equal(ui.element('resetsPanel').hidden, false);
@@ -218,7 +218,7 @@ test('reset controls identify the account, confirm, and send dashboard credentia
   const request = ui.requests.find(request => request.url === '/dashboard/api/resets/schedules');
   assert.equal(request.options.headers.Authorization, 'Bearer synthetic-session-key');
   assert.equal(request.options.headers['X-Reset-Scheduler'], 'dashboard-v1');
-  assert.deepEqual(JSON.parse(request.options.body), { credit_id: credit.id, account_id_hint: '123456', expires_at: credit.expires_at, offset_minutes: 15 });
+  assert.deepEqual(JSON.parse(request.options.body), { credit_id: credit.id, account_handle: 'fake-handle', expires_at: credit.expires_at, offset_minutes: 15 });
   request.respond({ error: { message: 'fake reset error' } }, 400);
   await settled();
   assert.match(ui.element('resetsError').textContent, /fake reset error/);

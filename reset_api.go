@@ -18,6 +18,7 @@ const resetMutationValue = "dashboard-v1"
 
 type resetAccountStatus struct {
 	AccountIDHint         string                   `json:"account_id_hint"`
+	AccountHandle         string                   `json:"account_handle"`
 	PlanType              string                   `json:"plan_type"`
 	AvailableCount        *int                     `json:"available_count"`
 	Credits               []resetCredit            `json:"credits"`
@@ -36,7 +37,7 @@ type resetDashboardStatus struct {
 
 type resetCreateInput struct {
 	CreditID      string     `json:"credit_id"`
-	AccountIDHint string     `json:"account_id_hint"`
+	AccountHandle string     `json:"account_handle,omitempty"`
 	ExpiresAt     time.Time  `json:"expires_at"`
 	ScheduledFor  *time.Time `json:"scheduled_for"`
 	OffsetMinutes *float64   `json:"offset_minutes"`
@@ -120,8 +121,10 @@ func (m *resetManager) move(ctx context.Context, id string, when time.Time) (res
 }
 
 func (u *resetUpstream) accountForCredit(ctx context.Context, in resetCreateInput) (string, error) {
-	seen := make(map[string]bool)
-	var accountID, rejection string
+	if len(u.proxy.pool.accounts) > 1 && in.AccountHandle == "" {
+		return "", resetInputError("account_handle is required for an account pool")
+	}
+	var selected resetAccess
 	var authErr error
 	for _, acct := range u.proxy.pool.accounts {
 		a, err := loadResetAccess(ctx, acct)
@@ -130,36 +133,28 @@ func (u *resetUpstream) accountForCredit(ctx context.Context, in resetCreateInpu
 			continue
 		}
 		id := a.access.AccountID
-		if seen[id] || (in.AccountIDHint != "" && in.AccountIDHint != resetAccountHint(id)) {
+		if in.AccountHandle != "" && in.AccountHandle != resetAccountHandle(id) {
 			continue
 		}
-		seen[id] = true
-		inv, err := u.inventory(ctx, a)
-		if err != nil {
-			return "", resetGatewayError{err}
+		if selected.acct != nil && selected.access.AccountID != id {
+			return "", resetInputError("account_handle matches more than one account")
 		}
-		if _, matches := inv.find(in.CreditID); matches == 0 {
-			continue
+		selected = a
+	}
+	if selected.acct == nil {
+		if in.AccountHandle == "" && authErr != nil {
+			return "", resetGatewayError{authErr}
 		}
-		if reason := inv.rejectReason(in.CreditID, in.ExpiresAt); reason != "" {
-			rejection = reason
-			continue
-		}
-		if accountID != "" {
-			return "", resetInputError("credit matches multiple accounts; specify account_id_hint")
-		}
-		accountID = id
+		return "", resetInputError("the selected Codex account is not available")
 	}
-	if accountID != "" {
-		return accountID, nil
+	inv, err := u.inventory(ctx, selected)
+	if err != nil {
+		return "", resetGatewayError{err}
 	}
-	if rejection != "" {
-		return "", resetInputError(rejection)
+	if reason := inv.rejectReason(in.CreditID, in.ExpiresAt); reason != "" {
+		return "", resetInputError(reason)
 	}
-	if authErr != nil {
-		return "", resetGatewayError{authErr}
-	}
-	return "", resetInputError("the exact credit is not currently available")
+	return selected.access.AccountID, nil
 }
 
 func (u *resetUpstream) listAccounts(ctx context.Context) []resetAccountStatus {
@@ -179,6 +174,7 @@ func (u *resetUpstream) listAccounts(ctx context.Context) []resetAccountStatus {
 		}
 		seen[id] = true
 		row.AccountIDHint = resetAccountHint(id)
+		row.AccountHandle = resetAccountHandle(id)
 		if inv, err := u.inventory(ctx, a); err == nil {
 			row.Credits, row.AvailableCount = inv.Credits, inv.AvailableCount
 		} else {

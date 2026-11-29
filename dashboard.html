@@ -986,7 +986,7 @@
           const counts = count == null ? "" : `${count} reset credit${count === 1 ? "" : "s"}`;
           const applicable = summary?.applicable_available_count;
           const inventory = account.credits.map((credit, ci) => {
-            const armed = active.some(s => s.credit_id === credit.id && s.account_id_hint === account.account_id_hint);
+            const armed = active.some(s => s.credit_id === credit.id && s.account_handle === account.account_handle);
             const available = !armed && credit.status === "available" && credit.is_supported_by_plan !== false;
             return `<div class="reset-row"><div><strong>${esc(credit.title || "Reset credit")}</strong>
               <p class="reset-meta">${esc(credit.id)} · ${esc(armed ? "scheduled" : credit.is_supported_by_plan === false ? "not supported" : credit.status)}</p>
@@ -1082,7 +1082,7 @@
         if (!Number.isFinite(value.getTime())) return;
         resetSelection = selection;
         const target = selection.schedule || selection.body;
-        $("resetTimeCredit").textContent = `${target.credit_id} · account …${target.account_id_hint}`;
+        $("resetTimeCredit").textContent = `${target.credit_id} · account …${selection.schedule?.account_id_hint || selection.accountHint}`;
         $("resetTimeTitle").textContent = selection.schedule ? "Move redemption" : "Choose redemption time";
         $("resetTimeSubmit").textContent = selection.schedule ? "Move schedule" : "Arm reset";
         $("resetTime").value = new Date(value.getTime() - value.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
@@ -1122,8 +1122,8 @@
         const offset = $("resetOffset");
         if (action === "offset" && (!offset.reportValidity() || !offset.value)) return;
         const when = new Date(Date.parse(credit.expires_at) - (Number(offset.value) || 15) * 60000);
-        const body = { account_id_hint: account.account_id_hint, credit_id: credit.id, expires_at: credit.expires_at };
-        if (action === "custom") openResetTime({ body }, when);
+        const body = { account_handle: account.account_handle, credit_id: credit.id, expires_at: credit.expires_at };
+        if (action === "custom") openResetTime({ body, accountHint: account.account_id_hint }, when);
         else if (confirm(`Arm ${credit.id} for ${resetLocalTime(when)} on account …${account.account_id_hint}?`)) {
           mutateReset("", { ...body, offset_minutes: Number(offset.value) });
         }

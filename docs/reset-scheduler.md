@@ -45,8 +45,9 @@ must be RFC 3339, including a timezone.
 | `POST /dashboard/api/resets/schedules/{id}/cancel` | No body needed | `200` with `{ "schedule": … }` |
 | `POST /dashboard/api/resets/schedules/{id}/reschedule` | `scheduled_for` | `200` with `{ "schedule": … }` |
 
-An account row contains its last six ID characters (`account_id_hint`),
-`plan_type`, `available_count`, inventory `credits`, and `rate_limit` usage
+An account row contains its opaque `account_handle`, a display-only
+`account_id_hint` (last six ID characters), `plan_type`, `available_count`,
+inventory `credits`, and `rate_limit` usage
 windows. Each inventory entry gives the ID, status, expiry, and title and plan
 support when reported upstream. `codex_credits` contains upstream balance data
 when available (a numeric `balance`, flags, and approximate message ranges).
@@ -55,14 +56,14 @@ and `applicable_available_count` when reported. Unavailable upstream data is
 reported per account without hiding stored schedules. Events are newest first.
 
 For example, the following schedules an exact inventory credit 15 minutes
-before expiry. Supply `account_id_hint` when an ID and expiry match multiple
-accounts in a pool:
+before expiry. Include the `account_handle` returned by GET when the broker
+uses a pool. A single-account broker accepts requests without a handle.
 
 ```json
 {
   "credit_id": "example-reset-credit",
   "expires_at": "2030-01-01T12:00:00Z",
-  "account_id_hint": "123456",
+  "account_handle": "0123456789abcdef0123456789abcdef",
   "offset_minutes": 15
 }
 ```
