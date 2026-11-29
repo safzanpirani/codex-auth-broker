@@ -34,6 +34,7 @@ type resetFixture struct {
 	consumes          []resetTestConsume
 	usageCalls        int
 	lastInventoryAuth string
+	onInventory       func(http.ResponseWriter)
 	onConsume         func(http.ResponseWriter, *http.Request) bool
 	staleCount        bool
 }
@@ -107,6 +108,10 @@ func (f *resetFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":20}},"credits":{"has_credits":true,"unlimited":false,"overage_limit_reached":false,"balance":"48712.7148375000","approx_local_messages":[1,2],"approx_cloud_messages":[3,4]},"rate_limit_reset_credits":{"available_count":1,"applicable_available_count":0}}`)
 	case "/credits":
 		f.lastInventoryAuth = r.Header.Get("Authorization")
+		if f.onInventory != nil {
+			f.onInventory(w)
+			return
+		}
 		count := len(credits)
 		if f.staleCount {
 			count = 1
@@ -491,7 +496,7 @@ func TestResetSchedulerConsume401ForcesRefresh(t *testing.T) {
 func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
 		name, field, reason string
-	}{{"started", "redeem_started_at", "already started redeeming elsewhere"}, {"redeemed", "redeemed_at", "already started redeeming elsewhere"}, {"consume error", "", "reset upstream returned HTTP 400 (credit_not_applicable)"}} {
+	}{{"started", "redeem_started_at", "already started redeeming elsewhere"}, {"redeemed", "redeemed_at", "already started redeeming elsewhere"}, {"consume error", "", "reset upstream returned HTTP 400 (upstream_error)"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResetFixture(t)
 			armed := f.arm(f.input())
@@ -817,18 +822,29 @@ func TestResetSchedulerStateLockRefusesSecondOwner(t *testing.T) {
 	t.Cleanup(second.close)
 }
 
-func TestResetSchedulerErrorCodeAllowlist(t *testing.T) {
-	for _, tc := range []struct {
-		body, code string
-	}{
-		{`{"detail":{"code":"reset.not-applicable_2","message":"sensitive"}}`, "reset.not-applicable_2"},
-		{`{"error":{"code":"invalid free text","message":"sensitive"}}`, ""},
-		{`{"error":{"code":"UPPER_CASE"},"code":"untrusted_top_level"}`, ""},
-		{`{"error":{"code":"` + strings.Repeat("a", 65) + `"}}`, ""},
+func TestResetSchedulerErrorCodesUseOnlyKnownLocalLabels(t *testing.T) {
+	for _, tc := range []struct{ body, label string }{
+		{`{"detail":{"code":"token_expired","message":"sensitive"}}`, "authentication_expired"},
+		{`{"error":{"code":"plausible_private_value","message":"sensitive"}}`, "upstream_error"},
+		{`{"error":{"code":"UNKNOWN"},"code":"token_expired"}`, "upstream_error"},
+		{`{"detail":{"code":"token_expired"`, "upstream_error"},
 	} {
-		if code, parsed := resetErrorFields([]byte(tc.body)); code != tc.code || !parsed {
-			t.Fatalf("parsed code = %q, valid error object = %t; want %q", code, parsed, tc.code)
+		if label := resetErrorLabel([]byte(tc.body)); label != tc.label {
+			t.Fatalf("got label %q, want %q", label, tc.label)
 		}
+	}
+	f := newResetFixture(t)
+	f.onInventory = func(w http.ResponseWriter) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]string{
+			"code": "plausible_private_value", "message": "not for the dashboard",
+		}})
+	}
+	const want = "reset upstream returned HTTP 503 (upstream_error)"
+	if got := f.get().Accounts[0].Error; got != want {
+		t.Fatalf("status API inventory error = %q", got)
+	}
+	if w := f.post("/schedules", f.input()); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), want) || strings.Contains(w.Body.String(), "plausible_private_value") {
+		t.Fatalf("mutation inventory error = %d %s", w.Code, w.Body)
 	}
 }
 

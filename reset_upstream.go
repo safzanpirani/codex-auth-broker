@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,13 +145,12 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		message := fmt.Sprintf("reset upstream returned HTTP %d", resp.StatusCode)
+		label := "upstream_error"
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
-		code, _ := resetErrorFields(data)
-		if readErr == nil && code != "" {
-			message += " (" + code + ")"
+		if readErr == nil {
+			label = resetErrorLabel(data)
 		}
-		return resetUpstreamHTTPError{resp.StatusCode, message}
+		return resetUpstreamHTTPError{resp.StatusCode, fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label)}
 	}
 	if out == nil {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024+1))
@@ -168,28 +166,27 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	return nil
 }
 
-var resetErrorCodePattern = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
+var knownResetErrorLabels = map[string]string{
+	"token_expired":           "authentication_expired",
+	"token_invalidated":       "authentication_invalidated",
+	"invalid_authentication":  "authentication_invalid",
+	"workspace_access_denied": "account_access_denied",
+}
 
-func resetErrorFields(body []byte) (code string, parsedError bool) {
-	if len(body) > 16*1024 {
-		return "", false
-	}
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
-		return "", false
-	}
-	for _, field := range [...]string{"error", "detail"} {
-		switch value := payload[field].(type) {
-		case string:
-			parsedError = parsedError || value != ""
-		case map[string]any:
-			parsedError = parsedError || len(value) != 0
-			if candidate, ok := value["code"].(string); ok && resetErrorCodePattern.MatchString(candidate) {
-				return candidate, true
+func resetErrorLabel(body []byte) string {
+	if len(body) <= 16*1024 {
+		var payload map[string]any
+		if json.Unmarshal(body, &payload) == nil {
+			for _, field := range [...]string{"error", "detail"} {
+				value, _ := payload[field].(map[string]any)
+				code, _ := value["code"].(string)
+				if label := knownResetErrorLabels[code]; label != "" {
+					return label
+				}
 			}
 		}
 	}
-	return "", parsedError
+	return "upstream_error"
 }
 
 type resetCredit struct {
