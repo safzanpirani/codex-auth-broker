@@ -79,11 +79,10 @@ cancel a schedule after processing starts return `409`.
 
 A schedule starts `armed`. Before every consume POST, the broker saves the
 attempt count and dispatch marker with the original credit and redemption
-request IDs. HTTP 2xx, timeouts, connection errors, and HTTP 5xx never trigger
-another POST. Only a fully read HTTP 4xx response can make a retry eligible.
-For a 401, the response must also indicate a rejected token; the broker
-refreshes it only if another attempt fits. Other 401 responses fail without
-refreshing or retrying.
+request IDs. Only a fully read HTTP 429 or a fully read HTTP 401 with an exact
+token rejection code (`token_expired`, `invalid_token`, or `token_invalidated`)
+can make a retry eligible. For those 401s, the broker refreshes the token only
+if another attempt fits. All other outcomes are checked without another POST.
 
 An eligible retry must be before expiry, after backoff, and backed by fresh
 inventory confirming that the exact credit is still available and has not

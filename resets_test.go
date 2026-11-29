@@ -501,6 +501,8 @@ func TestResetSchedulerConsume401DoesNotRefreshWithoutEligibleRetry(t *testing.T
 		attempts             int
 	}{
 		{name: "workspace rejection", body: `{"error":{"code":"workspace_access_denied"}}`, attempts: 1},
+		{name: "workspace token policy", body: `{"error":{"code":"workspace_token_policy"}}`, attempts: 1},
+		{name: "message alone", body: `{"error":{"message":"expired token"}}`, attempts: 1},
 		{name: "unreadable token rejection", body: tokenExpiredBody, truncate: true, attempts: 1},
 		{name: "attempt cap reached", body: tokenExpiredBody, attempts: resetMaxAttempts},
 		{name: "no time for backoff", body: tokenExpiredBody, nearExpiry: true, attempts: 1},
@@ -534,13 +536,28 @@ func TestResetSchedulerConsume401DoesNotRefreshWithoutEligibleRetry(t *testing.T
 				}
 			}
 			job := f.get().Schedules[0]
-			if job.Status != resetFailed || !strings.Contains(job.LastError, "HTTP 401") || job.Attempts != tc.attempts || len(f.consumeCalls()) != tc.attempts || refreshes.Load() != 0 {
+			if job.Status != resetProcessing || !slices.ContainsFunc(f.get().Events, func(e resetEvent) bool { return strings.Contains(e.Message, "HTTP 401") }) || job.Attempts != tc.attempts || len(f.consumeCalls()) != tc.attempts || refreshes.Load() != 0 {
 				t.Fatalf("ineligible 401 triggered recovery: %+v, refreshes=%d", job, refreshes.Load())
+			}
+			if job.NextAttemptAt == nil {
+				t.Fatal("ineligible 401 did not schedule verification")
+			}
+			if job.NextAttemptAt.Before(f.expiry) {
+				f.now = *job.NextAttemptAt
+				f.m.tick(t.Context(), f.now)
+				if got := f.get().Schedules[0]; got.Status != resetProcessing || len(f.consumeCalls()) != tc.attempts || refreshes.Load() != 0 {
+					t.Fatalf("ineligible 401 replayed after backoff: %+v, refreshes=%d", got, refreshes.Load())
+				}
 			}
 			data, err := os.ReadFile(f.m.path)
 			var disk resetState
 			if err != nil || json.Unmarshal(data, &disk) != nil || len(disk.Schedules) != 1 || disk.Schedules[0].DispatchedAt == nil {
 				t.Fatalf("dispatch marker disappeared: %v", err)
+			}
+			f.now = f.expiry
+			f.m.tick(t.Context(), f.now)
+			if job := f.get().Schedules[0]; job.Status != resetFailed || job.LastError != "outcome unknown, not retried" || len(f.consumeCalls()) != tc.attempts || refreshes.Load() != 0 {
+				t.Fatalf("ineligible 401 did not stay read-only: %+v, refreshes=%d", job, refreshes.Load())
 			}
 		})
 	}
@@ -617,7 +634,7 @@ func TestResetSchedulerRetriesOnlyWithFreshUnusedInventory(t *testing.T) {
 	}
 }
 
-func TestResetSchedulerDoesNotRetryWithoutUnusedInventoryEvidence(t *testing.T) {
+func TestResetSchedulerAmbiguousRejectionsStayReadOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		respond func(*resetFixture, http.ResponseWriter)
@@ -626,10 +643,16 @@ func TestResetSchedulerDoesNotRetryWithoutUnusedInventoryEvidence(t *testing.T) 
 			f.credits[resetTestAccount][0]["redeem_started_at"] = f.now
 			w.WriteHeader(http.StatusTooManyRequests)
 		}},
-		{"truncated 4xx despite untouched inventory", func(f *resetFixture, w http.ResponseWriter) {
+		{"truncated 429 despite untouched inventory", func(f *resetFixture, w http.ResponseWriter) {
 			w.Header().Set("Content-Length", "1024")
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(http.StatusTooManyRequests)
 			io.WriteString(w, `{"error":{"code":`)
+		}},
+		{"complete 408 despite untouched inventory", func(_ *resetFixture, w http.ResponseWriter) {
+			writeJSON(w, http.StatusRequestTimeout, map[string]string{"error": "request timeout"})
+		}},
+		{"complete 499 despite untouched inventory", func(_ *resetFixture, w http.ResponseWriter) {
+			writeJSON(w, 499, map[string]string{"error": "client closed request"})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -647,6 +670,14 @@ func TestResetSchedulerDoesNotRetryWithoutUnusedInventoryEvidence(t *testing.T) 
 			f.m.tick(t.Context(), f.now)
 			if got := f.get().Schedules[0]; got.Status != resetProcessing || len(f.consumeCalls()) != 1 || got.Attempts != 1 {
 				t.Fatalf("consume replayed without proof: %+v", got)
+			}
+			f.mu.Lock()
+			f.credits[resetTestAccount] = []map[string]any{}
+			f.mu.Unlock()
+			f.now = f.now.Add(time.Minute)
+			f.m.tick(t.Context(), f.now)
+			if job := f.get().Schedules[0]; job.Status != resetRedeemed || len(f.consumeCalls()) != 1 {
+				t.Fatalf("read-only verification did not complete: %+v", job)
 			}
 		})
 	}
@@ -956,14 +987,21 @@ func TestResetSchedulerStateLockRefusesSecondOwner(t *testing.T) {
 }
 
 func TestResetSchedulerErrorCodesUseOnlyKnownLocalLabels(t *testing.T) {
-	for _, tc := range []struct{ body, label string }{
-		{`{"detail":{"code":"token_expired","message":"sensitive"}}`, "authentication_expired"},
-		{`{"error":{"code":"plausible_private_value","message":"sensitive"}}`, "upstream_error"},
-		{`{"error":{"code":"UNKNOWN"},"code":"token_expired"}`, "upstream_error"},
-		{`{"detail":{"code":"token_expired"`, "upstream_error"},
+	for _, tc := range []struct {
+		body, label   string
+		tokenRejected bool
+	}{
+		{`{"detail":{"code":"token_expired","message":"sensitive"}}`, "authentication_expired", true},
+		{`{"error":{"code":"invalid_token"}}`, "authentication_invalid", true},
+		{`{"error":{"code":"token_invalidated"}}`, "authentication_invalidated", true},
+		{`{"error":{"code":"invalid_authentication"}}`, "authentication_invalid", false},
+		{`{"error":{"code":"workspace_token_policy"}}`, "upstream_error", false},
+		{`{"error":{"code":"plausible_private_value","message":"sensitive"}}`, "upstream_error", false},
+		{`{"error":{"code":"UNKNOWN"},"code":"token_expired"}`, "upstream_error", false},
+		{`{"detail":{"code":"token_expired"`, "upstream_error", false},
 	} {
-		if label := resetErrorLabel([]byte(tc.body)); label != tc.label {
-			t.Fatalf("got label %q, want %q", label, tc.label)
+		if label, rejected := resetErrorDetails([]byte(tc.body)); label != tc.label || rejected != tc.tokenRejected {
+			t.Fatalf("got label %q, token rejection %t; want %q, %t", label, rejected, tc.label, tc.tokenRejected)
 		}
 	}
 	f := newResetFixture(t)

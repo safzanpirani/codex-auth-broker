@@ -146,17 +146,17 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		label := "upstream_error"
+		label, tokenRejected := "upstream_error", false
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
 		complete := readErr == nil && len(data) <= 16*1024
 		if complete {
-			label = resetErrorLabel(data)
+			label, tokenRejected = resetErrorDetails(data)
 		}
 		return resetUpstreamHTTPError{
 			status:        resp.StatusCode,
 			message:       fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label),
 			bodyComplete:  complete,
-			tokenRejected: method == http.MethodPost && resp.StatusCode == http.StatusUnauthorized && complete && upstreamTokenRejected(data),
+			tokenRejected: method == http.MethodPost && resp.StatusCode == http.StatusUnauthorized && tokenRejected,
 		}
 	}
 	if out == nil {
@@ -171,27 +171,30 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	return nil
 }
 
-var knownResetErrorLabels = map[string]string{
-	"token_expired":           "authentication_expired",
-	"token_invalidated":       "authentication_invalidated",
-	"invalid_authentication":  "authentication_invalid",
-	"workspace_access_denied": "account_access_denied",
-}
-
-func resetErrorLabel(body []byte) string {
+// Consume eligibility uses exact codes, not the proxy's broader 401 heuristic.
+func resetErrorDetails(body []byte) (label string, tokenRejected bool) {
 	if len(body) <= 16*1024 {
 		var payload map[string]any
 		if json.Unmarshal(body, &payload) == nil {
 			for _, field := range [...]string{"error", "detail"} {
 				value, _ := payload[field].(map[string]any)
 				code, _ := value["code"].(string)
-				if label := knownResetErrorLabels[code]; label != "" {
-					return label
+				switch code {
+				case "token_expired":
+					return "authentication_expired", true
+				case "invalid_token":
+					return "authentication_invalid", true
+				case "token_invalidated":
+					return "authentication_invalidated", true
+				case "invalid_authentication":
+					return "authentication_invalid", false
+				case "workspace_access_denied":
+					return "account_access_denied", false
 				}
 			}
 		}
 	}
-	return "upstream_error"
+	return "upstream_error", false
 }
 
 type resetCredit struct {
