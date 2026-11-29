@@ -79,17 +79,20 @@ cancel a schedule after processing starts return `409`.
 
 A schedule starts `armed`. Before every consume POST, the broker saves the
 attempt count and dispatch marker with the original credit and redemption
-request IDs. A failed POST is never proof that the credit was not spent.
-The broker retries only before expiry, after backoff, and only if fresh
-inventory confirms that the exact credit is still available and has not
-started redeeming. There are at most three POSTs, all with the same request
-body. After an authentication rejection, token refresh comes before the
-inventory check and any retry.
+request IDs. HTTP 2xx, timeouts, connection errors, and HTTP 5xx never trigger
+another POST. Only a fully read HTTP 4xx response can make a retry eligible.
+For a 401, the response must also indicate a rejected token; the broker
+refreshes it only if another attempt fits. Other 401 responses fail without
+refreshing or retrying.
 
-Without that evidence the broker only checks inventory until the exact credit
-disappears (`redeemed`) or expires (`failed`, outcome unknown). Another schedule
-for that credit is blocked until expiry. If the credit was already redeeming
-elsewhere at dispatch time, the schedule fails without sending consume.
+An eligible retry must be before expiry, after backoff, and backed by fresh
+inventory confirming that the exact credit is still available and has not
+started redeeming. There are at most three POSTs, all with the same request
+body. When there is no safe retry, the broker verifies the outcome from inventory
+until the exact credit disappears (`redeemed`) or expires (`failed`, outcome
+unknown). Another schedule for that credit is blocked until expiry. If the
+credit was already redeeming elsewhere at dispatch time, the schedule fails
+without sending consume.
 
 An overdue `armed` schedule runs when the broker comes back if the credit has
 not expired. The event log records the delay. If the credit expired before the

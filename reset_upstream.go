@@ -104,9 +104,10 @@ type resetTransient string
 func (e resetTransient) Error() string { return string(e) }
 
 type resetUpstreamHTTPError struct {
-	status       int
-	message      string
-	bodyComplete bool
+	status        int
+	message       string
+	bodyComplete  bool
+	tokenRejected bool
 }
 
 func (e resetUpstreamHTTPError) Error() string { return e.message }
@@ -151,7 +152,12 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 		if complete {
 			label = resetErrorLabel(data)
 		}
-		return resetUpstreamHTTPError{resp.StatusCode, fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label), complete}
+		return resetUpstreamHTTPError{
+			status:        resp.StatusCode,
+			message:       fmt.Sprintf("reset upstream returned HTTP %d (%s)", resp.StatusCode, label),
+			bodyComplete:  complete,
+			tokenRejected: method == http.MethodPost && resp.StatusCode == http.StatusUnauthorized && complete && upstreamTokenRejected(data),
+		}
 	}
 	if out == nil {
 		// Headers alone establish acceptance. A broken or stalled body must

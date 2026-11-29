@@ -618,10 +618,20 @@ func (m *resetManager) dispatch(consumeCtx, ctx context.Context, acct resetAcces
 	if err != nil {
 		message = err.Error()
 		if response, ok := errors.AsType[resetUpstreamHTTPError](err); ok {
-			job.RetryPending = job.Attempts < resetMaxAttempts && response.bodyComplete && response.status >= 400 && response.status < 500 && response.status != http.StatusUnauthorized
-			if response.status == http.StatusUnauthorized && response.bodyComplete && job.Attempts < resetMaxAttempts {
+			canRetry := job.Attempts < resetMaxAttempts && m.now().Add(resetRetryDelay*time.Duration(job.Attempts)).Before(job.CreditExpiresAt)
+			if response.status == http.StatusUnauthorized {
+				// A completed, recognizable token rejection is the sole 401
+				// exception. Never touch credentials if a retry cannot fit.
+				if !canRetry || !response.tokenRejected || consumeCtx.Err() != nil {
+					return m.finish(job, resetFailed, message, nil)
+				}
 				fresh, refreshErr := acct.acct.mgr.forceRefresh(consumeCtx, acct.access.AccessToken)
-				job.RetryPending = refreshErr == nil && fresh.AccountID == job.AccountID
+				if refreshErr != nil || fresh.AccountID != job.AccountID {
+					return m.finish(job, resetFailed, message+"; token refresh did not enable a retry", nil)
+				}
+				job.RetryPending = true
+			} else {
+				job.RetryPending = canRetry && response.bodyComplete && response.status >= 400 && response.status < 500
 			}
 		}
 	}

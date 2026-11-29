@@ -494,6 +494,58 @@ func TestResetSchedulerConsume401ForcesRefresh(t *testing.T) {
 	}
 }
 
+func TestResetSchedulerConsume401DoesNotRefreshWithoutEligibleRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, body           string
+		truncate, nearExpiry bool
+		attempts             int
+	}{
+		{name: "workspace rejection", body: `{"error":{"code":"workspace_access_denied"}}`, attempts: 1},
+		{name: "unreadable token rejection", body: tokenExpiredBody, truncate: true, attempts: 1},
+		{name: "attempt cap reached", body: tokenExpiredBody, attempts: resetMaxAttempts},
+		{name: "no time for backoff", body: tokenExpiredBody, nearExpiry: true, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResetFixture(t)
+			mgr := f.proxy.pool.accounts[0].mgr
+			var refreshes atomic.Int32
+			mgr.client = fakeTokenEndpoint(&refreshes, http.StatusOK, fakeAccessToken(t, resetTestAccount, f.now.Add(9*24*time.Hour)))
+			f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
+				if len(f.consumes) < tc.attempts {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return true
+				}
+				if tc.truncate {
+					w.Header().Set("Content-Length", "1024")
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				io.WriteString(w, tc.body)
+				return true
+			}
+			armed := f.arm(f.input())
+			f.now = armed.ScheduledFor
+			if tc.nearExpiry {
+				f.now = f.expiry.Add(-time.Second)
+			}
+			for range tc.attempts {
+				f.m.tick(t.Context(), f.now)
+				if scheduled := f.get().Schedules[0].NextAttemptAt; scheduled != nil {
+					f.now = *scheduled
+				}
+			}
+			job := f.get().Schedules[0]
+			if job.Status != resetFailed || !strings.Contains(job.LastError, "HTTP 401") || job.Attempts != tc.attempts || len(f.consumeCalls()) != tc.attempts || refreshes.Load() != 0 {
+				t.Fatalf("ineligible 401 triggered recovery: %+v, refreshes=%d", job, refreshes.Load())
+			}
+			data, err := os.ReadFile(f.m.path)
+			var disk resetState
+			if err != nil || json.Unmarshal(data, &disk) != nil || len(disk.Schedules) != 1 || disk.Schedules[0].DispatchedAt == nil {
+				t.Fatalf("dispatch marker disappeared: %v", err)
+			}
+		})
+	}
+}
+
 func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
 		name, field, reason string
