@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const html = readFileSync(join(__dirname, '..', 'dashboard.html'), 'utf8');
 const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]);
 
-function dashboard({ resets = false } = {}) {
+function dashboard({ resets = false, confirm = () => true } = {}) {
   const nodes = new Map();
   const requests = [];
   const intervals = [];
@@ -39,7 +39,7 @@ function dashboard({ resets = false } = {}) {
     document: { body: { dataset: { resetScheduler: resets ? 'on' : 'off' } }, getElementById: element, querySelectorAll: () => [], addEventListener() {} },
     window: {},
     sessionStorage: storage(session), localStorage: storage(new Map()),
-    confirm: message => { confirmations.push(message); return true; },
+    confirm: message => { confirmations.push(message); return confirm(); },
     setInterval: (fn, ms) => intervals.push({ fn, ms }),
     fetch: (url, options) => new Promise(resolve => {
       requests.push({ url, options, respond(body, status = 200) {
@@ -200,7 +200,8 @@ test('Codex credit balance is independent of the reset scheduler', async () => {
 });
 
 test('reset controls identify the account, confirm, and send dashboard credentials', async () => {
-  const ui = dashboard({ resets: true });
+  let accepted = false;
+  const ui = dashboard({ resets: true, confirm: () => accepted });
   const credit = { id: 'fake-credit-id', status: 'available', expires_at: '2030-01-01T12:00:00Z', title: 'Full reset' };
   ui.requests.find(request => request.url === '/dashboard/api/resets').respond({
     enabled: true, accounts: [{ account_id_hint: '123456', account_handle: 'fake-handle', credits: [credit], rate_limit_reset_credits: { available_count: 1, applicable_available_count: 0 }, codex_credits: { balance: 42 } }],
@@ -213,7 +214,12 @@ test('reset controls identify the account, confirm, and send dashboard credentia
   assert.match(ui.element('resetsContent').innerHTML, /1 reset credit, 0 usable now/);
   assert.doesNotMatch(ui.element('resetsContent').innerHTML, /data-reset-action="(?:cancel|move)"/);
   ui.element('resetOffset').value = '15';
-  ui.element('resetsContent').handlers.click({ target: { closest: () => ({ dataset: { resetAction: 'offset', account: '0', credit: '0' } }) } });
+  const clickRedeem = () => ui.element('resetsContent').handlers.click({ target: { closest: () => ({ dataset: { resetAction: 'offset', account: '0', credit: '0' } }) } });
+  clickRedeem();
+  assert.match(ui.confirmations.at(-1), /fake-credit-id.*123456/);
+  assert.equal(ui.requests.some(request => request.url === '/dashboard/api/resets/schedules'), false);
+  accepted = true;
+  clickRedeem();
   assert.match(ui.confirmations.at(-1), /fake-credit-id.*123456/);
   const request = ui.requests.find(request => request.url === '/dashboard/api/resets/schedules');
   assert.equal(request.options.headers.Authorization, 'Bearer synthetic-session-key');

@@ -283,24 +283,40 @@ func TestResetSchedulerPoolAndOneActiveSchedule(t *testing.T) {
 }
 
 func TestResetSchedulerMoveAndCancel(t *testing.T) {
-	f := newResetFixture(t)
-	armed := f.arm(f.input())
-	moveTo := f.now.Add(20 * time.Minute)
-	w := f.post("/schedules/"+armed.ID+"/reschedule", map[string]time.Time{"scheduled_for": moveTo})
-	if w.Code != http.StatusOK {
-		t.Fatalf("reschedule = %d: %s", w.Code, w.Body)
-	}
-	job := f.get().Schedules[0]
-	if job.ID != armed.ID || job.Attempts != 0 || !job.ScheduledFor.Equal(moveTo) {
-		t.Fatalf("move did not retain one pending job: %+v", job)
-	}
-	if w := f.post("/schedules/"+armed.ID+"/cancel", nil); w.Code != http.StatusOK {
-		t.Fatalf("cancel = %d: %s", w.Code, w.Body)
-	}
-	if got := f.get().Schedules[0].Status; got != resetCancelled {
-		t.Fatalf("cancelled job status = %s", got)
-	}
-	f.arm(f.input())
+	t.Run("move", func(t *testing.T) {
+		f := newResetFixture(t)
+		armed := f.arm(f.input())
+		moveTo := f.now.Add(20 * time.Minute)
+		w := f.post("/schedules/"+armed.ID+"/reschedule", map[string]time.Time{"scheduled_for": moveTo})
+		if w.Code != http.StatusOK {
+			t.Fatalf("reschedule = %d: %s", w.Code, w.Body)
+		}
+		f.now = armed.ScheduledFor
+		f.m.tick(t.Context(), f.now)
+		job := f.get().Schedules[0]
+		if job.ID != armed.ID || job.Attempts != 0 || !job.ScheduledFor.Equal(moveTo) || len(f.consumeCalls()) != 0 {
+			t.Fatalf("moved schedule changed or fired at old time: %+v", job)
+		}
+		f.now = moveTo
+		f.m.tick(t.Context(), f.now)
+		job = f.get().Schedules[0]
+		if job.ID != armed.ID || job.Status != resetRedeemed || job.Attempts != 1 || len(f.consumeCalls()) != 1 {
+			t.Fatalf("moved schedule did not fire at new time: %+v", job)
+		}
+	})
+	t.Run("cancel", func(t *testing.T) {
+		f := newResetFixture(t)
+		armed := f.arm(f.input())
+		if w := f.post("/schedules/"+armed.ID+"/cancel", nil); w.Code != http.StatusOK {
+			t.Fatalf("cancel = %d: %s", w.Code, w.Body)
+		}
+		f.now = armed.ScheduledFor
+		f.m.tick(t.Context(), f.now)
+		if got := f.get().Schedules[0].Status; got != resetCancelled || len(f.consumeCalls()) != 0 {
+			t.Fatalf("cancelled job was not left alone: %s", got)
+		}
+		f.arm(f.input())
+	})
 }
 
 func TestResetSchedulerProcessingAndAttemptedCannotBeChanged(t *testing.T) {
