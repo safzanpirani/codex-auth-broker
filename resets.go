@@ -29,9 +29,10 @@ const (
 )
 
 var (
-	errResetNotFound = errors.New("schedule not found")
-	errResetActive   = errors.New("this credit already has an active schedule")
-	errResetLocked   = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
+	errResetNotFound   = errors.New("schedule not found")
+	errResetActive     = errors.New("this credit already has an active schedule")
+	errResetDispatched = errors.New("this credit already has an unexpired dispatch; it will not be retried")
+	errResetLocked     = errors.New("only an armed schedule with zero attempts can be cancelled or moved")
 )
 
 type resetSchedule struct {
@@ -54,20 +55,27 @@ type resetSchedule struct {
 type resetVerification struct {
 	VerifiedAt     time.Time `json:"verified_at"`
 	TargetPresent  bool      `json:"target_present"`
-	AvailableCount int       `json:"available_count"`
+	AvailableCount *int      `json:"available_count"`
 	Recovered      bool      `json:"recovered,omitempty"`
 }
 
 type resetJob struct {
 	resetSchedule
-	AccountID       string `json:"account_id"`
-	RedeemRequestID string `json:"redeem_request_id"`
-	BeforeCount     *int   `json:"available_count_before_consume,omitempty"`
-	ConsumeAccepted bool   `json:"consume_accepted,omitempty"`
+	AccountID       string     `json:"account_id"`
+	RedeemRequestID string     `json:"redeem_request_id"`
+	DispatchedAt    *time.Time `json:"dispatched_at,omitempty"`
+	DispatchAttempt int        `json:"dispatch_attempt,omitempty"`
+	VerifyAttempts  int        `json:"verify_attempts,omitempty"`
+	BeforeCount     *int       `json:"available_count_before_consume,omitempty"` // legacy pre-POST marker
+	interrupted     bool
 }
 
 func (job resetJob) active() bool {
 	return job.Status == resetArmed || job.Status == resetProcessing
+}
+
+func (job resetJob) holdsDispatch(now time.Time) bool {
+	return job.DispatchedAt != nil && now.Before(job.CreditExpiresAt)
 }
 
 func (job resetJob) dueAt() time.Time {
@@ -94,7 +102,6 @@ type resetManager struct {
 	upstream *resetUpstream
 	path     string
 	now      func() time.Time
-	verify   [3]time.Duration
 
 	mu    sync.Mutex
 	state resetState
@@ -103,8 +110,7 @@ type resetManager struct {
 func newResetManager(path string, upstream *resetUpstream) (*resetManager, error) {
 	m := &resetManager{
 		upstream: upstream, path: path, now: time.Now,
-		verify: [3]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second},
-		state:  resetState{Version: 1, Schedules: []resetJob{}, Events: []resetEvent{}},
+		state: resetState{Version: 1, Schedules: []resetJob{}, Events: []resetEvent{}},
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -122,6 +128,15 @@ func newResetManager(path string, upstream *resetUpstream) (*resetManager, error
 	ids := make(map[string]bool)
 	active := make(map[[2]string]bool)
 	for i, job := range m.state.Schedules {
+		if job.active() && job.BeforeCount != nil && job.DispatchedAt == nil {
+			// Older state journaled a baseline before sending consume. Both a
+			// processing job and an armed retry with that baseline are unsafe to replay.
+			job.DispatchedAt, job.DispatchAttempt = &job.UpdatedAt, job.Attempts
+			job.BeforeCount = nil
+		}
+		if job.active() && job.DispatchedAt != nil {
+			job.Status, job.interrupted = resetProcessing, true
+		}
 		switch job.Status {
 		case resetArmed, resetProcessing, resetRedeemed, resetFailed, resetMissed, resetCancelled:
 		default:
@@ -136,7 +151,8 @@ func newResetManager(path string, upstream *resetUpstream) (*resetManager, error
 		if job.active() {
 			active[key] = true
 		}
-		m.state.Schedules[i].AccountIDHint = resetAccountHint(job.AccountID)
+		job.AccountIDHint = resetAccountHint(job.AccountID)
+		m.state.Schedules[i] = job
 	}
 	if len(m.state.Events) > resetEventLimit {
 		m.state.Events = m.state.Events[len(m.state.Events)-resetEventLimit:]
@@ -172,7 +188,7 @@ func (m *resetManager) saveLocked() error {
 }
 
 // A state transition and its event are one commit. In particular, never send
-// consume if either the processing claim or the inventory baseline failed to save.
+// consume if either the processing claim or the dispatch marker failed to save.
 func (m *resetManager) commitLocked(index int, job resetJob, kind, message string) error {
 	priorSchedules, priorEvents := m.state.Schedules, m.state.Events
 	var previous resetJob
@@ -237,7 +253,13 @@ func (m *resetManager) arm(accountID, creditID string, expiry, when time.Time) (
 		return resetSchedule{}, err
 	}
 	for _, job := range m.state.Schedules {
-		if job.active() && job.AccountID == accountID && job.CreditID == creditID {
+		if job.AccountID != accountID || job.CreditID != creditID {
+			continue
+		}
+		if job.holdsDispatch(now) {
+			return resetSchedule{}, errResetDispatched
+		}
+		if job.active() {
 			return resetSchedule{}, errResetActive
 		}
 	}
@@ -303,7 +325,7 @@ func (m *resetManager) tick(ctx context.Context, start time.Time) {
 	var ids []string
 	m.mu.Lock()
 	for _, job := range m.state.Schedules {
-		if job.Status == resetProcessing || (job.Status == resetArmed && !job.dueAt().After(now)) {
+		if job.active() && !job.dueAt().After(now) {
 			ids = append(ids, job.ID)
 		}
 	}
@@ -334,10 +356,13 @@ func (m *resetManager) claim(id string, start time.Time) (resetJob, bool, error)
 	defer m.mu.Unlock()
 	i := m.scheduleIndex(id)
 	job := m.state.Schedules[i]
+	now := m.now().UTC()
 	if job.Status == resetProcessing {
+		if job.dueAt().After(now) {
+			return resetJob{}, false, nil
+		}
 		return job, true, nil
 	}
-	now := m.now().UTC()
 	due := job.dueAt()
 	if job.Status != resetArmed || due.After(now) {
 		return resetJob{}, false, nil
@@ -369,6 +394,7 @@ func (m *resetManager) recordJob(job resetJob, kind, msg string) error {
 func (m *resetManager) finish(job resetJob, status, reason string, verification *resetVerification) error {
 	now := m.now().UTC()
 	job.Status, job.LastError, job.CompletedAt, job.Verification = status, reason, &now, verification
+	job.NextAttemptAt = nil
 	message := reason
 	if status == resetRedeemed {
 		message = "Redemption verified"
@@ -402,86 +428,79 @@ func (m *resetManager) execute(ctx context.Context, job resetJob) error {
 	if err != nil {
 		return m.retryOrFail(ctx, job, err)
 	}
-	if job.ConsumeAccepted {
-		if proof := m.proof(job, before, false); proof != nil {
-			return m.finish(job, resetRedeemed, "", proof)
-		}
-		if _, matches := before.find(job.CreditID); matches == 0 {
-			return m.retryOrFail(ctx, job, resetTransient("consume succeeded but inventory did not confirm a lower count"))
-		}
+	acct, err = loadResetAccess(consumeCtx, acct.acct)
+	if err != nil {
+		return m.retryOrFail(ctx, job, err)
+	}
+	if acct.access.AccountID != job.AccountID {
+		return m.finish(job, resetFailed, "the scheduled Codex account changed before redemption", nil)
 	}
 	if reason := before.rejectReason(job.CreditID, job.CreditExpiresAt); reason != "" {
 		return m.finish(job, resetFailed, reason, nil)
 	}
-	switch {
-	case before.AvailableCount == nil || *before.AvailableCount <= 0:
-		return m.retryOrFail(ctx, job, resetTransient("upstream inventory has no usable available count"))
-	case !m.now().Before(job.CreditExpiresAt):
+	now := m.now().UTC()
+	if !now.Before(job.CreditExpiresAt) {
 		return m.finish(job, resetMissed, "target credit expired before redemption could start", nil)
 	}
-	job.BeforeCount = before.AvailableCount
+	job.DispatchedAt, job.DispatchAttempt = &now, job.Attempts
 	if err := m.recordJob(job, "", ""); err != nil {
 		return err
 	}
-	if err := m.upstream.consume(consumeCtx, acct, job); err != nil {
+	outcome, err := m.upstream.consume(consumeCtx, acct, job)
+	if outcome == resetRejected {
+		job.DispatchedAt, job.DispatchAttempt = nil, 0
 		return m.retryOrFail(ctx, job, err)
 	}
-	job.ConsumeAccepted = true
-	if err := m.recordJob(job, "", ""); err != nil {
+	if ctx.Err() != nil {
+		return nil // The dispatch marker survives shutdown for read-only verification.
+	}
+	message := "Consume accepted; verifying inventory without replay"
+	if err != nil {
+		message = err.Error() + "; verifying inventory without replay"
+	}
+	if err := m.recordJob(job, "verifying", message); err != nil {
 		return err
 	}
-	var lastErr error = resetTransient("consume succeeded but inventory did not confirm redemption")
-	for _, delay := range m.verify {
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case <-timer.C:
-		}
-		inventory, err := m.upstream.inventory(ctx, acct)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if proof := m.proof(job, inventory, false); proof != nil {
-			return m.finish(job, resetRedeemed, "", proof)
-		}
-	}
-	return m.retryOrFail(ctx, job, lastErr)
+	return m.verifyDispatch(ctx, job)
 }
 
-func (m *resetManager) proof(job resetJob, inventory resetInventory, recovered bool) *resetVerification {
-	_, matches := inventory.find(job.CreditID)
-	if matches != 0 || job.BeforeCount == nil || inventory.AvailableCount == nil || *inventory.AvailableCount >= *job.BeforeCount {
-		return nil
+func (m *resetManager) verifyDispatch(ctx context.Context, job resetJob) error {
+	if !m.now().Before(job.CreditExpiresAt) {
+		return m.finish(job, resetFailed, "outcome unknown, not retried", nil)
 	}
-	return &resetVerification{VerifiedAt: m.now().UTC(), AvailableCount: *inventory.AvailableCount, Recovered: recovered}
-}
-
-func (m *resetManager) recoverJob(ctx context.Context, job resetJob) error {
-	message := "redemption was interrupted; inventory did not confirm it, and consume was not replayed"
-	if job.BeforeCount != nil {
-		acct, err := m.upstream.findAccount(ctx, job.AccountID)
-		if err == nil {
-			var inventory resetInventory
-			inventory, err = m.upstream.inventory(ctx, acct)
-			if err == nil {
-				// After expiry, absence is not evidence if no successful POST
-				// was recorded: the credit could have expired unspent.
-				if job.ConsumeAccepted || m.now().Before(job.CreditExpiresAt) {
-					if proof := m.proof(job, inventory, true); proof != nil {
-						return m.finish(job, resetRedeemed, "", proof)
-					}
-				}
+	verifyCtx, cancel := context.WithDeadline(ctx, job.CreditExpiresAt)
+	defer cancel()
+	a, err := m.upstream.findAccount(verifyCtx, job.AccountID)
+	if err == nil {
+		inv, err := m.upstream.inventory(verifyCtx, a)
+		if err == nil && m.now().Before(job.CreditExpiresAt) {
+			if _, matches := inv.find(job.CreditID); matches == 0 {
+				return m.finish(job, resetRedeemed, "", &resetVerification{
+					VerifiedAt: m.now().UTC(), AvailableCount: inv.AvailableCount, Recovered: job.interrupted,
+				})
 			}
-		}
-		if err != nil {
-			message = "redemption was interrupted; consume was not replayed: " + err.Error()
 		}
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	return m.finish(job, resetFailed, message, nil)
+	now := m.now().UTC()
+	if !now.Before(job.CreditExpiresAt) {
+		return m.finish(job, resetFailed, "outcome unknown, not retried", nil)
+	}
+	backoff := [...]time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
+	next := now.Add(backoff[min(job.VerifyAttempts, len(backoff)-1)])
+	if next.After(job.CreditExpiresAt) {
+		next = job.CreditExpiresAt
+	}
+	job.NextAttemptAt, job.VerifyAttempts = &next, job.VerifyAttempts+1
+	job.LastError = "outcome not yet confirmed; checking inventory without replay"
+	return m.recordJob(job, "", "")
+}
+
+func (m *resetManager) recoverJob(ctx context.Context, job resetJob) error {
+	if job.DispatchedAt == nil {
+		return m.finish(job, resetFailed, "redemption was interrupted before dispatch", nil)
+	}
+	return m.verifyDispatch(ctx, job)
 }

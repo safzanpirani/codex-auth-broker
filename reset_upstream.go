@@ -96,9 +96,27 @@ type resetTransient string
 
 func (e resetTransient) Error() string { return string(e) }
 
+type resetConsumeRejection struct {
+	status  int
+	message string
+}
+
+func (e resetConsumeRejection) Error() string { return e.message }
+
+type resetConsumeOutcome bool
+
+const (
+	resetAmbiguous resetConsumeOutcome = false
+	resetRejected  resetConsumeOutcome = true
+)
+
 func resetRetryable(err error) bool {
 	_, ok := errors.AsType[resetTransient](err)
-	return ok
+	if ok {
+		return true
+	}
+	rejection, ok := errors.AsType[resetConsumeRejection](err)
+	return ok && rejection.status == http.StatusTooManyRequests
 }
 
 func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endpoint string, body []byte, out any) error {
@@ -115,18 +133,27 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, _, err := u.proxy.doWithAuthRecovery(u.client, a.acct, a.access, req)
+	var canReplay func([]byte) bool
+	if method == http.MethodPost {
+		canReplay = isResetErrorBody
+	}
+	resp, _, err := u.proxy.doWithAuthRecoveryIf(u.client, a.acct, a.access, req, canReplay)
 	if err != nil {
 		return resetTransient("reset upstream request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message := fmt.Sprintf("reset upstream returned HTTP %d", resp.StatusCode)
+		var rejected bool
 		if method == http.MethodPost {
-			data, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
+			rejected = err == nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && isResetErrorBody(data)
 			if detail := resetConsumeError(data, resp.Header.Get("Content-Type"), a.access); detail != "" {
 				message = detail
 			}
+		}
+		if rejected {
+			return resetConsumeRejection{resp.StatusCode, message}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			return resetTransient(message)
@@ -142,6 +169,29 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 		return resetTransient("reset upstream returned unreadable JSON")
 	}
 	return nil
+}
+
+func isResetErrorBody(body []byte) bool {
+	if len(body) > 16*1024 {
+		return false
+	}
+	var parsed map[string]any
+	if json.Unmarshal(body, &parsed) != nil {
+		return false
+	}
+	for _, key := range []string{"error", "detail"} {
+		switch field := parsed[key].(type) {
+		case string:
+			if field != "" {
+				return true
+			}
+		case map[string]any:
+			if len(field) != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func resetConsumeError(body []byte, contentType string, access accessMaterial) string {
@@ -259,28 +309,22 @@ func (u *resetUpstream) inventory(ctx context.Context, a resetAccess) (resetInve
 	return wire.resetInventory, nil
 }
 
-func (u *resetUpstream) consume(ctx context.Context, a resetAccess, job resetJob) error {
-	// Reacquire through the same manager because inventory may have forced a
-	// refresh. Recheck identity before any POST, not just its 401 replay.
-	a, err := loadResetAccess(ctx, a.acct)
-	if err != nil {
-		return err
-	}
-	if a.access.AccountID != job.AccountID {
-		return errors.New("the scheduled Codex account changed before redemption")
-	}
+func (u *resetUpstream) consume(ctx context.Context, a resetAccess, job resetJob) (resetConsumeOutcome, error) {
 	body, err := json.Marshal(struct {
 		CreditID        string `json:"credit_id"`
 		RedeemRequestID string `json:"redeem_request_id"`
 	}{job.CreditID, job.RedeemRequestID})
 	if err != nil {
-		return err
+		return resetAmbiguous, err
 	}
 	if err := u.request(ctx, a, http.MethodPost, u.creditsURL+"/consume", body, nil); err != nil {
-		return err
+		if _, rejected := errors.AsType[resetConsumeRejection](err); rejected {
+			return resetRejected, err
+		}
+		return resetAmbiguous, err
 	}
 	u.usageCache.Delete(job.AccountID)
-	return nil
+	return resetAmbiguous, nil
 }
 
 type resetUsageWindow struct {

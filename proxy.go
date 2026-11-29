@@ -452,12 +452,16 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 // benchTokenRejected) and try the next account. A 401 whose body names some
 // other problem passes through untouched, with tokenRejected false.
 func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, access accessMaterial, req *http.Request) (resp *http.Response, tokenRejected bool, err error) {
+	return p.doWithAuthRecoveryIf(client, acct, access, req, nil)
+}
+
+func (p *responsesProxy) doWithAuthRecoveryIf(client *http.Client, acct *account, access accessMaterial, req *http.Request, canReplay func([]byte) bool) (resp *http.Response, tokenRejected bool, err error) {
 	resp, err = client.Do(req)
 	if err != nil {
 		return nil, false, err
 	}
 	body, rejected := bufferTokenRejection(resp)
-	if !rejected {
+	if !rejected || (canReplay != nil && !canReplay(body)) {
 		return resp, false, nil
 	}
 	summary := summarizeUpstreamError(body, resp.StatusCode)

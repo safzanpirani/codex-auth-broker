@@ -261,7 +261,7 @@ func (p *responsesProxy) handleResetMutation(w http.ResponseWriter, r *http.Requ
 		switch {
 		case errors.Is(err, errResetNotFound):
 			status = http.StatusNotFound
-		case errors.Is(err, errResetActive), errors.Is(err, errResetLocked):
+		case errors.Is(err, errResetActive), errors.Is(err, errResetLocked), errors.Is(err, errResetDispatched):
 			status = http.StatusConflict
 		default:
 			if _, badInput := errors.AsType[resetInputError](err); badInput {

@@ -66,7 +66,6 @@ func newResetFixture(t *testing.T, ids ...string) *resetFixture {
 		t.Fatal(err)
 	}
 	m.now = func() time.Time { return f.now }
-	m.verify = [3]time.Duration{}
 	f.m = m
 	f.proxy.resets = m
 	f.mux = newServerMux(f.proxy)
@@ -124,11 +123,11 @@ func (f *resetFixture) upstream(w http.ResponseWriter, r *http.Request) {
 		matched := false
 		for _, job := range state.Schedules {
 			if job.AccountID == id && job.CreditID == attempt.CreditID && job.RedeemRequestID == attempt.RedeemRequestID {
-				matched = job.Status == resetProcessing && job.Attempts >= 1 && job.BeforeCount != nil
+				matched = job.Status == resetProcessing && job.DispatchedAt != nil && job.DispatchAttempt == job.Attempts
 			}
 		}
 		if !matched {
-			f.t.Error("consume was called before the processing claim and baseline were persisted")
+			f.t.Error("consume was called before the dispatch marker was persisted")
 		}
 		if f.onConsume != nil && f.onConsume(w, r) {
 			return
@@ -216,7 +215,7 @@ func (f *resetFixture) restart() {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	m.now, m.verify = f.m.now, f.m.verify
+	m.now = f.m.now
 	f.m, f.proxy.resets = m, m
 }
 
@@ -235,7 +234,7 @@ func TestResetSchedulerArmFireRedeem(t *testing.T) {
 	state := f.get()
 	job := state.Schedules[0]
 	calls := len(f.consumeCalls())
-	if job.Status != resetRedeemed || job.Attempts != 1 || job.CompletedAt == nil || job.Verification == nil || job.Verification.TargetPresent || job.Verification.AvailableCount != 0 || calls != 1 {
+	if job.Status != resetRedeemed || job.Attempts != 1 || job.CompletedAt == nil || job.Verification == nil || job.Verification.TargetPresent || job.Verification.AvailableCount == nil || *job.Verification.AvailableCount != 0 || calls != 1 {
 		t.Fatalf("result = %+v, consume calls = %d", job, calls)
 	}
 	if latest := state.Events[0]; latest.Kind != resetRedeemed || latest.ScheduleID != job.ID {
@@ -314,7 +313,7 @@ func TestResetSchedulerProcessingAndAttemptedCannotBeChanged(t *testing.T) {
 }
 
 func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
-	for _, tc := range []struct{ name, want string }{{"present", resetFailed}, {"gone", resetRedeemed}} {
+	for _, tc := range []struct{ name, want string }{{"present", resetProcessing}, {"gone", resetRedeemed}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResetFixture(t)
 			armed := f.arm(f.input())
@@ -341,8 +340,13 @@ func TestResetSchedulerRestartDoesNotReplayProcessing(t *testing.T) {
 			if tc.want == resetRedeemed && (got.Verification == nil || !got.Verification.Recovered) {
 				t.Fatalf("expected recovery verification: %+v", got)
 			}
-			if tc.want == resetFailed && !strings.Contains(got.LastError, "not replayed") {
-				t.Fatalf("missing recovery reason: %+v", got)
+			if tc.want == resetProcessing {
+				f.now = f.expiry
+				f.m.tick(t.Context(), f.now)
+				got := f.get().Schedules[0]
+				if got.Status != resetFailed || got.LastError != "outcome unknown, not retried" || len(f.consumeCalls()) != 0 {
+					t.Fatalf("interrupted dispatch at expiry = %+v", got)
+				}
 			}
 		})
 	}
@@ -369,7 +373,9 @@ func TestResetSchedulerStartupOverdueArmed(t *testing.T) {
 				if calls != 0 {
 					t.Fatal("expired credit was consumed")
 				}
-			} else if calls != 1 || events[1].Kind != "late" || !strings.Contains(events[1].Message, "5m0s") {
+			} else if calls != 1 || !slices.ContainsFunc(events, func(e resetEvent) bool {
+				return e.Kind == "late" && strings.Contains(e.Message, "5m0s")
+			}) {
 				t.Fatalf("missing late fire: consumes = %d, events = %+v", calls, events)
 			}
 		})
@@ -458,15 +464,16 @@ func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 	}
 }
 
-func TestResetSchedulerRetryKeepsRequestIDAndVerifiesCount(t *testing.T) {
+func TestResetSchedulerRetriesOnlyExplicitRetryableRejection(t *testing.T) {
 	f := newResetFixture(t)
 	f.staleCount = true
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
 		if len(f.consumes) == 1 {
-			w.WriteHeader(http.StatusTooManyRequests)
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "retry later"})
 			return true
 		}
-		return false
+		w.WriteHeader(http.StatusNoContent) // Success, but inventory still lists the credit.
+		return true
 	}
 	armed := f.arm(f.input())
 	f.now = armed.ScheduledFor
@@ -478,11 +485,11 @@ func TestResetSchedulerRetryKeepsRequestIDAndVerifiesCount(t *testing.T) {
 	f.now = *got.NextAttemptAt
 	f.m.tick(t.Context(), f.now)
 	got = f.get().Schedules[0]
-	if consumes := f.consumeCalls(); got.Status != resetArmed || got.Attempts != 2 || got.Verification != nil || len(consumes) != 2 || consumes[0] != consumes[1] {
+	if consumes := f.consumeCalls(); got.Status != resetProcessing || got.Attempts != 2 || got.Verification != nil || len(consumes) != 2 || consumes[0] != consumes[1] {
 		t.Fatalf("count verification = %+v, calls = %+v", got, consumes)
 	}
 	f.mu.Lock()
-	f.staleCount = false
+	f.credits[resetTestAccount] = []map[string]any{} // The inventory count may lag the item list.
 	f.mu.Unlock()
 	f.now = *got.NextAttemptAt
 	f.m.tick(t.Context(), f.now)
@@ -591,20 +598,53 @@ func TestResetSchedulerPersistenceFailurePreventsConsume(t *testing.T) {
 	}
 }
 
-func TestResetSchedulerNoRetryAtExpiry(t *testing.T) {
+func TestResetSchedulerAmbiguousServerErrorExpiresWithoutReplay(t *testing.T) {
 	f := newResetFixture(t)
-	f.arm(f.input())
-	f.mu.Lock()
-	f.now = f.expiry.Add(-(resetRetryDelay + resetRetrySlack))
+	armed := f.arm(f.input())
 	f.onConsume = func(w http.ResponseWriter, _ *http.Request) bool {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unknown"})
+		return true
+	}
+	f.now = armed.ScheduledFor
+	f.m.tick(t.Context(), f.now)
+	got := f.get().Schedules[0]
+	if got.Status != resetProcessing || got.NextAttemptAt == nil {
+		t.Fatalf("unexpected schedule after 5xx: %+v", got)
+	}
+	if w := f.post("/schedules", f.input()); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "unexpired dispatch") {
+		t.Fatalf("ambiguous dispatch did not block rearm: %d %s", w.Code, w.Body)
+	}
+	f.now = *got.NextAttemptAt
+	f.m.tick(t.Context(), f.now)
+	f.now = f.expiry
+	f.m.tick(t.Context(), f.now)
+	got = f.get().Schedules[0]
+	if calls := len(f.consumeCalls()); got.Status != resetFailed || got.LastError != "outcome unknown, not retried" || calls != 1 || got.NextAttemptAt != nil {
+		t.Fatalf("ambiguous dispatch at expiry = %+v, consume calls = %d", got, calls)
+	}
+}
+
+func TestResetSchedulerTimeoutAfterSpendDoesNotReplay(t *testing.T) {
+	f := newResetFixture(t)
+	armed := f.arm(f.input())
+	f.mu.Lock()
+	f.onConsume = func(_ http.ResponseWriter, r *http.Request) bool {
+		f.credits[resetTestAccount] = []map[string]any{}
+		<-r.Context().Done() // The client times out after the backend applied the spend.
 		return true
 	}
 	f.mu.Unlock()
+	f.m.upstream.client.Timeout = 100 * time.Millisecond
+	f.now = armed.ScheduledFor
 	f.m.tick(t.Context(), f.now)
 	got := f.get().Schedules[0]
-	if calls := len(f.consumeCalls()); got.Status != resetFailed || calls != 1 || got.NextAttemptAt != nil {
-		t.Fatalf("unexpected retry at expiry: %+v, consume calls = %d", got, calls)
+	if got.Status == resetProcessing {
+		f.now = *got.NextAttemptAt
+		f.m.tick(t.Context(), f.now)
+		got = f.get().Schedules[0]
+	}
+	if calls := len(f.consumeCalls()); got.Status != resetRedeemed || got.Verification == nil || calls != 1 {
+		t.Fatalf("timed-out dispatch = %+v, consume calls = %d", got, calls)
 	}
 }
 

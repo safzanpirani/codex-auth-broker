@@ -72,17 +72,21 @@ cancel a schedule after processing starts return `409`.
 
 ## Redemption and restart behavior
 
-A schedule starts `armed`. The broker persists `processing` and the attempt
-count before sending a consume request. It records `redeemed` only after
-verification shows the credit is absent and the available count fell. If a
-credit has already started redeeming elsewhere, the schedule fails without
-sending consume. Retryable failures retry the exact credit with the same
-redemption request ID after 20 seconds, only if at least 5 seconds would
-remain before expiry.
+A schedule starts `armed`. The broker saves the attempt count and a dispatch
+marker before sending consume. If upstream explicitly rejects the request with
+a retryable 4xx error, the broker can retry the same redemption request ID
+after 20 seconds, provided more than 5 seconds would remain before expiry.
+
+After a successful response, timeout, connection error, or uncertain upstream
+error, the broker does not send consume again. It checks inventory with
+backoff until the exact credit disappears (`redeemed`) or expires (`failed`,
+outcome unknown). Another schedule for that credit is blocked until expiry.
+If the credit was already redeeming elsewhere at dispatch time, the schedule
+fails without sending consume.
 
 An overdue `armed` schedule runs when the broker comes back if the credit has
 not expired. The event log records the delay. If the credit expired before the
-broker could begin, the schedule is `missed`. An interrupted `processing`
-schedule is never replayed on startup. The broker checks the original
-account's inventory and either records a verified redemption or marks it
-`failed` with the reason. A `cancelled` schedule never runs.
+broker could begin, the schedule is `missed`. A dispatch interrupted by a
+restart is checked against inventory without replay. A `cancelled` schedule
+never runs. Upstream calls are sequential: a slow pooled account can delay
+another account's scheduled redemption.
