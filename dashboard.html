@@ -178,6 +178,21 @@
     .cache-pct{font-family:var(--font-data);font-size:.62rem;padding:1px 6px;background:var(--crust);color:var(--green);border:1px solid var(--s1);}
     .cache-pct.cold{color:var(--ov0);background:var(--crust);border-color:var(--s0);}
 
+    .kv[hidden]{display:none;}
+    #resetsPanel .panel-head{flex-wrap:wrap;}
+    #resetsBalances{overflow-wrap:anywhere;}
+    .reset-group + .reset-group{border-top:1px solid var(--s0);margin-top:12px;padding-top:12px;}
+    .reset-heading{margin:0 0 6px;font-size:.75rem;font-weight:600;color:var(--sub1);}
+    .reset-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 0;border-bottom:1px solid var(--s0);font-size:.73rem;}
+    .reset-row > div{min-width:0;overflow-wrap:anywhere;}
+    .reset-meta{font-size:.68rem;color:var(--sub0);margin:3px 0 0;}
+    .reset-form{margin-top:4px;}
+    .reset-input{border:1px solid var(--s1);background:var(--base);color:var(--text);padding:4px 6px;font:inherit;font-size:.72rem;}
+    .reset-offset{width:6ch;}
+    .reset-dialog{max-width:min(420px,calc(100% - 24px));padding:0;color:var(--text);}
+    .reset-dialog::backdrop{background:rgb(0 0 0 / .6);}
+    .reset-dialog form{display:grid;gap:12px;}
+
     @media (max-width:1180px){
       .kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr));}
       th.col-cache,td.col-cache,th.col-effort,td.col-effort{display:none;}
@@ -194,7 +209,7 @@
     }
   </style>
 </head>
-<body>
+<body data-reset-scheduler="off">
   <a class="skip" href="#main-content">Skip to content</a>
   <div class="shell">
     <aside>
@@ -205,6 +220,7 @@
       <dl class="status-list" aria-label="Broker state">
         <div class="kv"><dt>service</dt><dd id="serviceState">—</dd></div>
         <div class="kv"><dt>plan</dt><dd id="planType">—</dd></div>
+        <div class="kv" id="codexCreditsRow" hidden><dt>credits</dt><dd id="codexCreditsBalance"></dd></div>
         <div class="kv"><dt>account</dt><dd id="accountState">—</dd></div>
         <div class="kv"><dt>seen</dt><dd id="requestCount">0</dd></div>
         <div class="kv"><dt>retained</dt><dd id="retainedCount">0 / 0</dd></div>
@@ -272,6 +288,34 @@
           </div>
         </div>
       </section>
+
+      <section class="panel" id="resetsPanel" hidden>
+        <div class="panel-head">
+          <h3>Resets</h3>
+          <span class="mono small" id="resetsBalances"></span>
+        </div>
+        <div class="panel-body">
+          <label class="small muted row" for="resetOffset">Redeem before expiry
+            <input class="reset-input reset-offset" id="resetOffset" type="number" min="1" max="1440" step="any" value="15"> min
+          </label>
+          <p id="resetsError" class="error-text" role="status" hidden></p>
+          <div id="resetsContent" class="reset-form"></div>
+        </div>
+      </section>
+      <dialog class="panel reset-dialog" id="resetTimeDialog" aria-labelledby="resetTimeTitle">
+        <div class="panel-head"><h3 id="resetTimeTitle">Choose redemption time</h3></div>
+        <form id="resetTimeForm" class="panel-body">
+          <div class="small" id="resetTimeCredit"></div>
+          <label class="row small" for="resetTime">Local time
+            <input class="reset-input" id="resetTime" type="datetime-local" step="1" required>
+          </label>
+          <p id="resetTimeError" class="error-text" role="status" hidden></p>
+          <div class="row">
+            <button class="button" id="resetTimeSubmit" type="submit"></button>
+            <button class="button ghost" id="resetTimeClose" type="button">Close</button>
+          </div>
+        </form>
+      </dialog>
 
       <section class="panel">
         <div class="panel-head">
@@ -532,6 +576,7 @@
           const usage = await fetchJSON("/dashboard/api/usage", { signal: load.signal });
           if (!load.current()) return;
           const rate = usage.rate_limit || {};
+          showCodexCredits(usage.credits);
           $("planType").textContent = usage.plan_type || "—";
           $("accountState").textContent = (usage._broker && usage._broker.account_id_present) ? "linked" : "missing";
           const fetched = usage._broker && usage._broker.fetched_at;
@@ -542,6 +587,7 @@
         } catch (err) {
           if (!load.current() || err.name === "AbortError") return;
           $("planType").textContent = "—";
+          showCodexCredits(null);
           $("accountState").textContent = err.status === 401 ? "auth" : "error";
           const msg = '<div class="empty error">' + escapeHTML(err.message) + '</div>';
           $("primaryBody").innerHTML = msg;
@@ -876,8 +922,215 @@
           .replace(/"/g, "&quot;");
       }
 
+      const resetsPath = "/dashboard/api/resets";
+      const resetDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+      const resetNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+      let resetsData = null, resetsUnavailable = document.body.dataset.resetScheduler !== "on", resetSelection = null, resetBusy = false;
+
+      function codexBalance(credits) {
+        if (credits?.has_credits === false) return "none";
+        if (credits?.unlimited) return "Unlimited credits";
+        const balance = credits?.balance;
+        if (typeof balance !== "number" && (typeof balance !== "string" || !balance.trim())) return "";
+        return Number.isFinite(Number(balance)) ? resetNumber.format(Number(balance)) + " credits" : "";
+      }
+
+      function showCodexCredits(credits) {
+        const balance = codexBalance(credits);
+        $("codexCreditsBalance").textContent = balance;
+        $("codexCreditsRow").hidden = !balance;
+      }
+
+      function resetLocalTime(value) {
+        const date = new Date(value);
+        return value && Number.isFinite(date.getTime()) ? resetDateTime.format(date) : "—";
+      }
+
+      function updateResetCountdowns() {
+        const now = Date.now();
+        for (const el of $("resetsContent").querySelectorAll("[data-expiry]")) {
+          let seconds = Math.ceil((Date.parse(el.dataset.expiry) - now) / 1000);
+          if (!Number.isFinite(seconds)) { el.textContent = ""; continue; }
+          if (seconds <= 0) { el.textContent = " · expired"; continue; }
+          const days = Math.floor(seconds / 86400);
+          const hours = Math.floor(seconds % 86400 / 3600);
+          const minutes = Math.floor(seconds % 3600 / 60);
+          seconds %= 60;
+          el.textContent = " · " + (days ? `${days}d ${hours}h ${minutes}m` : `${hours ? hours + "h " : ""}${minutes}m ${seconds}s`) + " left";
+        }
+      }
+
+      function resetOffsetLabel() {
+        for (const button of $("resetsContent").querySelectorAll('[data-reset-action="offset"]')) {
+          button.textContent = `Redeem ${$("resetOffset").value || "15"} min before expiry`;
+        }
+      }
+
+      function setResetError(id, message) {
+        $(id).textContent = message;
+        $(id).hidden = !message;
+      }
+
+      function renderResets(data) {
+        const esc = escapeHTML;
+        const active = data.schedules.filter(s => s.status === "armed" || s.status === "processing");
+        const balances = data.accounts.flatMap(account => {
+          const balance = codexBalance(account.codex_credits);
+          return balance ? [data.accounts.length > 1 ? `…${account.account_id_hint} · ${balance}` : balance] : [];
+        });
+        $("resetsBalances").textContent = balances.join("  /  ");
+        const accounts = data.accounts.map((account, ai) => {
+          const accountName = [account.plan_type, account.account_id_hint && `…${account.account_id_hint}`].filter(Boolean).join(" · ") || "Codex account";
+          const summary = account.rate_limit_reset_credits;
+          const count = summary?.available_count ?? account.available_count;
+          const counts = count == null ? "" : `${count} reset credit${count === 1 ? "" : "s"}`;
+          const applicable = summary?.applicable_available_count;
+          const inventory = account.credits.map((credit, ci) => {
+            const armed = active.some(s => s.credit_id === credit.id && s.account_id_hint === account.account_id_hint);
+            const available = !armed && credit.status === "available" && credit.is_supported_by_plan !== false;
+            return `<div class="reset-row"><div><strong>${esc(credit.title || "Reset credit")}</strong>
+              <p class="reset-meta">${esc(credit.id)} · ${esc(armed ? "scheduled" : credit.is_supported_by_plan === false ? "not supported" : credit.status)}</p>
+              <p class="reset-meta">Expires ${esc(resetLocalTime(credit.expires_at))}<span data-expiry="${esc(credit.expires_at)}"></span></p></div>
+              ${available ? `<div class="row">
+                <button class="button" type="button" data-reset-action="offset" data-account="${ai}" data-credit="${ci}"></button>
+                <button class="button ghost" type="button" data-reset-action="custom" data-account="${ai}" data-credit="${ci}">Custom time</button>
+              </div>` : ""}</div>`;
+          });
+          return `<section class="reset-group"><h4 class="reset-heading">${esc(accountName)}${counts ? ` · ${esc(counts)}` : ""}${applicable != null ? `, ${esc(applicable)} usable now` : ""}</h4>
+            ${account.error ? `<p class="error-text">${esc(account.error)}</p>` : ""}
+            ${inventory.length ? inventory.join("") : account.error ? "" : '<p class="reset-meta">No reset credits.</p>'}</section>`;
+        });
+        function scheduleRow(s) {
+          const kind = { armed:"s4", processing:"s3", redeemed:"s2", failed:"s5", missed:"s5" }[s.status] || "";
+          const controls = s.status === "armed" && s.attempts === 0 ? `<div class="row">
+              <button class="button ghost" type="button" data-reset-action="move" data-schedule="${esc(s.id)}">Move</button>
+              <button class="button danger" type="button" data-reset-action="cancel" data-schedule="${esc(s.id)}">Cancel</button>
+            </div>` : "";
+          const date = s.completed_at || s.next_attempt_at || s.scheduled_for;
+          const label = s.next_attempt_at ? "Retry " : s.completed_at ? "" : "Scheduled ";
+          return `<div class="reset-row"><div><span class="status ${kind}">${esc(s.status)}</span> ${esc(s.credit_id)}
+            <p class="reset-meta">…${esc(s.account_id_hint)} · ${label}${esc(resetLocalTime(date))}</p>
+            ${s.last_error ? `<p class="error-text">${esc(s.last_error)}</p>` : ""}</div>${controls}</div>`;
+        }
+        const recent = data.schedules.filter(s => s.completed_at)
+          .sort((a, b) => Date.parse(b.completed_at) - Date.parse(a.completed_at)).slice(0, 10);
+        $("resetsContent").innerHTML = `${accounts.join("")}
+          <section class="reset-group"><h4 class="reset-heading">Active schedules</h4>
+            ${active.length ? active.map(scheduleRow).join("") : '<p class="reset-meta">No active schedules.</p>'}</section>
+          <section class="reset-group"><h4 class="reset-heading">Recent results</h4>
+            ${recent.length ? recent.map(scheduleRow).join("") : '<p class="reset-meta">No completed schedules.</p>'}</section>`;
+        resetOffsetLabel();
+        updateResetCountdowns();
+      }
+
+      async function loadResets(replace = true) {
+        if (resetsUnavailable) return;
+        const load = beginLoad("resets", replace);
+        if (!load) return;
+        try {
+          const data = await fetchJSON(resetsPath, { signal: load.signal });
+          if (!load.current()) return;
+          if (!data.enabled) { clearResets(); return; }
+          resetsData = data;
+          $("resetsPanel").hidden = false;
+          renderResets(data);
+          setResetError("resetsError", "");
+        } catch (err) {
+          if (!load.current() || err.name === "AbortError") return;
+          if ([401, 403, 404].includes(err.status)) {
+            if (err.status === 404) resetsUnavailable = true;
+            clearResets();
+          } else {
+            $("resetsPanel").hidden = !resetsData;
+            setResetError("resetsError", err.message);
+          }
+        } finally {
+          load.finish();
+        }
+      }
+
+      function clearResets() {
+        $("resetsPanel").hidden = true;
+        $("resetsBalances").textContent = "";
+        $("resetsContent").replaceChildren();
+        $("resetTimeDialog").close();
+        resetsData = resetSelection = null;
+      }
+
+      async function mutateReset(suffix, body, errorID = "resetsError") {
+        if (resetBusy) return;
+        resetBusy = true;
+        $("resetTimeSubmit").disabled = true;
+        setResetError(errorID, "");
+        try {
+          await fetchJSON(resetsPath + "/schedules" + suffix, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Reset-Scheduler": "dashboard-v1" },
+            body: JSON.stringify(body),
+          });
+          $("resetTimeDialog").close();
+          await loadResets();
+        } catch (err) {
+          setResetError($("resetTimeDialog").open ? errorID : "resetsError", err.message);
+        } finally {
+          $("resetTimeSubmit").disabled = false;
+          resetBusy = false;
+        }
+      }
+
+      function openResetTime(selection, value) {
+        if (!Number.isFinite(value.getTime())) return;
+        resetSelection = selection;
+        const target = selection.schedule || selection.body;
+        $("resetTimeCredit").textContent = `${target.credit_id} · account …${target.account_id_hint}`;
+        $("resetTimeTitle").textContent = selection.schedule ? "Move redemption" : "Choose redemption time";
+        $("resetTimeSubmit").textContent = selection.schedule ? "Move schedule" : "Arm reset";
+        $("resetTime").value = new Date(value.getTime() - value.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+        setResetError("resetTimeError", "");
+        $("resetTimeDialog").showModal();
+      }
+
+      $("resetOffset").addEventListener("input", resetOffsetLabel);
+      $("resetTimeClose").addEventListener("click", () => $("resetTimeDialog").close());
+      $("resetTimeForm").addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!resetSelection || resetBusy) return;
+        const when = new Date($("resetTime").value);
+        if (!Number.isFinite(when.getTime())) return;
+        const { schedule, body } = resetSelection;
+        if (schedule) {
+          mutateReset(`/${encodeURIComponent(schedule.id)}/reschedule`, { scheduled_for: when.toISOString() }, "resetTimeError");
+        } else {
+          // The dialog names the exact target and its local execution time.
+          mutateReset("", { ...body, scheduled_for: when.toISOString() }, "resetTimeError");
+        }
+      });
+      $("resetsContent").addEventListener("click", (event) => {
+        const button = event.target.closest("[data-reset-action]");
+        if (!button || !resetsData || resetBusy) return;
+        const action = button.dataset.resetAction;
+        if (action === "cancel" || action === "move") {
+          const schedule = resetsData.schedules.find(s => s.id === button.dataset.schedule);
+          if (!schedule) return;
+          if (action === "move") openResetTime({ schedule }, new Date(schedule.scheduled_for));
+          else if (confirm(`Cancel the schedule for ${schedule.credit_id}?`)) mutateReset(`/${encodeURIComponent(schedule.id)}/cancel`, {});
+          return;
+        }
+        const account = resetsData.accounts[Number(button.dataset.account)];
+        const credit = account?.credits[Number(button.dataset.credit)];
+        if (!credit) return;
+        const offset = $("resetOffset");
+        if (action === "offset" && (!offset.reportValidity() || !offset.value)) return;
+        const when = new Date(Date.parse(credit.expires_at) - (Number(offset.value) || 15) * 60000);
+        const body = { account_id_hint: account.account_id_hint, credit_id: credit.id, expires_at: credit.expires_at };
+        if (action === "custom") openResetTime({ body }, when);
+        else if (confirm(`Arm ${credit.id} for ${resetLocalTime(when)} on account …${account.account_id_hint}?`)) {
+          mutateReset("", { ...body, offset_minutes: Number(offset.value) });
+        }
+      });
+
       async function refreshAll() {
-        await Promise.allSettled([loadHealth(), loadUsage(), loadRequests(), loadCosts()]);
+        await Promise.allSettled([loadHealth(), loadUsage(), loadRequests(), loadCosts(), loadResets()]);
       }
 
       $("requestRows").addEventListener("click", (e) => {
@@ -902,6 +1155,8 @@
           sessionStorage.removeItem("codex_auth_broker_key");
           for (const controller of loads.values()) controller.abort();
           loads.clear();
+          clearResets();
+          showCodexCredits(null);
           state.requests = [];
           state.snapshot = null;
           state.expandedId = null;
@@ -974,7 +1229,8 @@
       setPill("refreshPill", "ok", "auto · 3s");
       refreshAll();
       setInterval(() => { if (!state.paused) loadRequests(false); }, 3000);
-      setInterval(() => { if (!state.paused) { loadUsage(false); loadCosts(false); } }, 30000);
+      setInterval(() => { if (!state.paused) { loadUsage(false); loadCosts(false); loadResets(false); } }, 30000);
+      setInterval(() => { if (resetsData) updateResetCountdowns(); }, 1000);
     })();
   </script>
   <script>

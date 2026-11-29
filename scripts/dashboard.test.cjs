@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const html = readFileSync(join(__dirname, '..', 'dashboard.html'), 'utf8');
 const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]);
 
-function dashboard() {
+function dashboard({ resets = false } = {}) {
   const nodes = new Map();
   const requests = [];
   const intervals = [];
@@ -21,6 +21,8 @@ function dashboard() {
         lastElementChild: { textContent: '' },
         classList: { add() {}, remove() {}, toggle() {} },
         setAttribute() {}, addEventListener(name, fn) { handlers[name] = fn; },
+        querySelectorAll() { return []; }, replaceChildren() { this.innerHTML = ''; },
+        showModal() { this.open = true; }, close() { this.open = false; }, reportValidity() { return true; },
         parentElement: { classList: { add() {}, remove() {}, toggle() {} } },
       };
       nodes.set(id, node);
@@ -34,7 +36,7 @@ function dashboard() {
   });
   const context = vm.createContext({
     AbortController,
-    document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} },
+    document: { body: { dataset: { resetScheduler: resets ? 'on' : 'off' } }, getElementById: element, querySelectorAll: () => [], addEventListener() {} },
     window: {},
     sessionStorage: storage(session), localStorage: storage(new Map()),
     confirm: message => { confirmations.push(message); return true; },
@@ -179,4 +181,45 @@ test('request details show upstream headers with HTML escaping', async () => {
   assert.match(detail, /x-request-id/);
   assert.match(detail, /&lt;script&gt;bad&lt;\/script&gt;/);
   assert.doesNotMatch(detail, /<script>/);
+});
+
+test('Codex credit balance is independent of the reset scheduler', async () => {
+  for (const [credits, expected] of [
+    [{ has_credits: true, balance: '48712.7148375000' }, new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(48713) + ' credits'],
+    [{ has_credits: true, balance: '0E-10' }, '0 credits'],
+    [{ has_credits: false }, 'none'],
+    [undefined, ''],
+  ]) {
+    const ui = dashboard();
+    assert.equal(ui.requests.some(request => request.url === '/dashboard/api/resets'), false);
+    ui.requests.find(request => request.url.endsWith('/usage')).respond({ credits });
+    await settled();
+    assert.equal(ui.element('codexCreditsBalance').textContent, expected);
+    assert.equal(ui.element('codexCreditsRow').hidden, !expected);
+  }
+});
+
+test('reset controls identify the account, confirm, and send dashboard credentials', async () => {
+  const ui = dashboard({ resets: true });
+  const credit = { id: 'fake-credit-id', status: 'available', expires_at: '2030-01-01T12:00:00Z', title: 'Full reset' };
+  ui.requests.find(request => request.url === '/dashboard/api/resets').respond({
+    enabled: true, accounts: [{ account_id_hint: '123456', credits: [credit], rate_limit_reset_credits: { available_count: 1, applicable_available_count: 0 }, codex_credits: { balance: 42 } }],
+    schedules: [{ id: 'fake-attempted', credit_id: 'fake-other', account_id_hint: '123456', status: 'armed', attempts: 1 }],
+  });
+  await settled();
+  assert.equal(ui.element('resetsPanel').hidden, false);
+  assert.match(ui.element('resetsBalances').textContent, /42 credits/);
+  assert.match(ui.element('resetsContent').innerHTML, /Full reset/);
+  assert.match(ui.element('resetsContent').innerHTML, /1 reset credit, 0 usable now/);
+  assert.doesNotMatch(ui.element('resetsContent').innerHTML, /data-reset-action="(?:cancel|move)"/);
+  ui.element('resetOffset').value = '15';
+  ui.element('resetsContent').handlers.click({ target: { closest: () => ({ dataset: { resetAction: 'offset', account: '0', credit: '0' } }) } });
+  assert.match(ui.confirmations.at(-1), /fake-credit-id.*123456/);
+  const request = ui.requests.find(request => request.url === '/dashboard/api/resets/schedules');
+  assert.equal(request.options.headers.Authorization, 'Bearer synthetic-session-key');
+  assert.equal(request.options.headers['X-Reset-Scheduler'], 'dashboard-v1');
+  assert.deepEqual(JSON.parse(request.options.body), { credit_id: credit.id, account_id_hint: '123456', expires_at: credit.expires_at, offset_minutes: 15 });
+  request.respond({ error: { message: 'fake reset error' } }, 400);
+  await settled();
+  assert.match(ui.element('resetsError').textContent, /fake reset error/);
 });

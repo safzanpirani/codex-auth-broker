@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -94,6 +96,10 @@ func (p *responsesProxy) handleDashboard(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if p.resets != nil {
+		_, _ = io.WriteString(w, dashboardHTMLWithResets())
+		return
+	}
 	_, _ = io.WriteString(w, dashboardHTML)
 }
 
@@ -237,3 +243,7 @@ func dashboardErrorSuffix(body []byte) string {
 
 //go:embed dashboard.html
 var dashboardHTML string
+
+var dashboardHTMLWithResets = sync.OnceValue(func() string {
+	return strings.Replace(dashboardHTML, `<body data-reset-scheduler="off">`, `<body data-reset-scheduler="on">`, 1)
+})
