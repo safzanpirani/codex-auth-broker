@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -814,6 +815,46 @@ func TestResetSchedulerStateLockRefusesSecondOwner(t *testing.T) {
 		}
 		t.Fatalf("second owner was not refused: %v", err)
 	}
+	t.Run("symlink aliases before first write", func(t *testing.T) {
+		dirAlias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(filepath.Dir(path), dirAlias); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		leafAlias := filepath.Join(t.TempDir(), "inherited.json")
+		if err := os.Symlink(path, leafAlias); err != nil {
+			t.Fatal(err)
+		}
+		for _, alias := range []string{filepath.Join(dirAlias, filepath.Base(path)), leafAlias} {
+			other, err := newResetManager(alias, nil)
+			if other != nil {
+				other.close()
+			}
+			if !errors.Is(err, errResetStateLocked) {
+				t.Fatalf("alias locked a different file: %v", err)
+			}
+		}
+		first.close()
+		aliasOwner, err := newResetManager(leafAlias, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(aliasOwner.close)
+		if aliasOwner.path != first.path {
+			t.Fatalf("alias path %q did not resolve to %q", aliasOwner.path, first.path)
+		}
+		if err := aliasOwner.saveLocked(); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Lstat(leafAlias); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("saving through alias replaced the symlink: %v", err)
+		}
+		if _, err := os.Stat(first.path); err != nil {
+			t.Fatalf("canonical state file was not written: %v", err)
+		}
+	})
 	first.close()
 	second, err := newResetManager(path, nil)
 	if err != nil {

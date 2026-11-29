@@ -453,13 +453,12 @@ func loadConfig(args []string) (config, error) {
 	cfg.authFile = cfg.authFiles[0]
 	if cfg.resetStateFile == "" {
 		cfg.resetStateFile = filepath.Join(filepath.Dir(cfg.authFile), "reset-schedules.json")
-	} else {
-		statePath, err := canonicalAuthPath(cfg.resetStateFile)
-		if err != nil {
-			return cfg, err
-		}
-		cfg.resetStateFile = statePath
 	}
+	statePath, err := canonicalAuthPath(cfg.resetStateFile)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.resetStateFile = statePath
 	if cfg.resetScheduler {
 		if _, exists := seen[cfg.resetStateFile]; exists {
 			return cfg, errors.New("reset-state-file must not be an auth file")
