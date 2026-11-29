@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -485,6 +486,10 @@ func (m *resetManager) claim(id string, start time.Time) (resetJob, bool, error)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	i := m.scheduleIndex(id)
+	if i < 0 {
+		slog.Debug("reset scheduler skipped a missing schedule", "schedule_id", id)
+		return resetJob{}, false, nil
+	}
 	job := m.state.Schedules[i]
 	now := m.now().UTC()
 	if job.Status == resetProcessing {

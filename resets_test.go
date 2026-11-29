@@ -946,3 +946,16 @@ func TestResetSchedulerBoundsHistoryWithoutLosingDispatchMarkers(t *testing.T) {
 		t.Fatalf("expired dispatch marker was not pruned: %d jobs, %d events", len(jobs), len(events))
 	}
 }
+
+func TestResetSchedulerMissingClaimIsNoOp(t *testing.T) {
+	f := newResetFixture(t)
+	armed := f.arm(f.input())
+	f.now = armed.ScheduledFor
+	if err := f.m.runJob(t.Context(), "missing-job", f.now); err != nil {
+		t.Fatalf("missing claim returned an error: %v", err)
+	}
+	jobs, events := f.m.snapshot()
+	if len(jobs) != 1 || jobs[0].ID != armed.ID || jobs[0].Status != resetArmed || len(events) != 1 || len(f.consumeCalls()) != 0 {
+		t.Fatalf("missing claim changed scheduler state: %+v, %+v", jobs, events)
+	}
+}
