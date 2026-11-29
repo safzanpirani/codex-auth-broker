@@ -453,7 +453,7 @@ func TestResetSchedulerConsume401ForcesRefresh(t *testing.T) {
 func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 	for _, tc := range []struct {
 		name, field, reason string
-	}{{"started", "redeem_started_at", "already started redeeming elsewhere"}, {"redeemed", "redeemed_at", "already started redeeming elsewhere"}, {"consume error", "", "This credit is not applicable right now."}} {
+	}{{"started", "redeem_started_at", "already started redeeming elsewhere"}, {"redeemed", "redeemed_at", "already started redeeming elsewhere"}, {"consume error", "", "reset upstream returned HTTP 400 (credit_not_applicable)"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResetFixture(t)
 			armed := f.arm(f.input())
@@ -462,7 +462,7 @@ func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 				f.credits[resetTestAccount][0][tc.field] = f.now
 			} else {
 				f.onConsume = func(w http.ResponseWriter, r *http.Request) bool {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"message": tc.reason}})
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"code": "credit_not_applicable", "message": "sensitive upstream free text"}})
 					return true
 				}
 			}
@@ -470,6 +470,12 @@ func TestResetSchedulerFireEligibilityAndUpstreamError(t *testing.T) {
 			f.now = armed.ScheduledFor
 			f.m.tick(t.Context(), f.now)
 			got := f.get().Schedules[0]
+			if tc.field == "" {
+				state, err := os.ReadFile(f.m.path)
+				if err != nil || bytes.Contains(state, []byte("sensitive upstream free text")) {
+					t.Fatalf("upstream free text persisted: %v", err)
+				}
+			}
 			if calls := len(f.consumeCalls()); got.Status != resetFailed || !strings.Contains(got.LastError, tc.reason) || (tc.field != "" && calls != 0) || (tc.field == "" && got.LastError != tc.reason) {
 				t.Fatalf("result = %+v, consume calls = %d", got, calls)
 			}
@@ -690,4 +696,19 @@ func TestResetSchedulerStateLockRefusesSecondOwner(t *testing.T) {
 		t.Fatalf("acquire after release: %v", err)
 	}
 	t.Cleanup(second.close)
+}
+
+func TestResetSchedulerErrorCodeAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		body, code string
+	}{
+		{`{"detail":{"code":"reset.not-applicable_2","message":"sensitive"}}`, "reset.not-applicable_2"},
+		{`{"error":{"code":"invalid free text","message":"sensitive"}}`, ""},
+		{`{"error":{"code":"UPPER_CASE"},"code":"untrusted_top_level"}`, ""},
+		{`{"error":{"code":"` + strings.Repeat("a", 65) + `"}}`, ""},
+	} {
+		if code, parsed := resetErrorFields([]byte(tc.body)); code != tc.code || !parsed {
+			t.Fatalf("parsed code = %q, valid error object = %t; want %q", code, parsed, tc.code)
+		}
+	}
 }

@@ -452,10 +452,10 @@ func (p *responsesProxy) dispatchUpstream(ctx context.Context, encoded []byte, i
 // benchTokenRejected) and try the next account. A 401 whose body names some
 // other problem passes through untouched, with tokenRejected false.
 func (p *responsesProxy) doWithAuthRecovery(client *http.Client, acct *account, access accessMaterial, req *http.Request) (resp *http.Response, tokenRejected bool, err error) {
-	return p.doWithAuthRecoveryIf(client, acct, access, req, nil)
+	return p.doWithAuthRecoveryIf(client, acct, access, req, nil, true)
 }
 
-func (p *responsesProxy) doWithAuthRecoveryIf(client *http.Client, acct *account, access accessMaterial, req *http.Request, canReplay func([]byte) bool) (resp *http.Response, tokenRejected bool, err error) {
+func (p *responsesProxy) doWithAuthRecoveryIf(client *http.Client, acct *account, access accessMaterial, req *http.Request, canReplay func([]byte) bool, logRecovery bool) (resp *http.Response, tokenRejected bool, err error) {
 	resp, err = client.Do(req)
 	if err != nil {
 		return nil, false, err
@@ -464,14 +464,22 @@ func (p *responsesProxy) doWithAuthRecoveryIf(client *http.Client, acct *account
 	if !rejected || (canReplay != nil && !canReplay(body)) {
 		return resp, false, nil
 	}
-	summary := summarizeUpstreamError(body, resp.StatusCode)
+	var summary string
+	if logRecovery {
+		summary = summarizeUpstreamError(body, resp.StatusCode)
+	}
 	if req.Body != nil && req.GetBody == nil {
-		log.Printf("codex account %s: upstream rejected the access token (%s); request body cannot be replayed, not refreshing", acct.label, summary)
+		if logRecovery {
+			log.Printf("codex account %s: upstream rejected the access token (%s); request body cannot be replayed, not refreshing", acct.label, summary)
+		}
 		return resp, true, nil
 	}
 	ctx := req.Context()
 	fresh, err := acct.mgr.forceRefresh(ctx, access.AccessToken)
 	if err != nil {
+		if !logRecovery {
+			return resp, true, nil
+		}
 		if throttled, ok := errors.AsType[*forcedRefreshThrottledError](err); ok {
 			if throttled.firstInWindow {
 				log.Printf("codex account %s: upstream rejected the access token (%s); %v (logged once per pause)", acct.label, summary, err)
@@ -491,14 +499,18 @@ func (p *responsesProxy) doWithAuthRecoveryIf(client *http.Client, acct *account
 	if fresh.AccountID != "" {
 		retry.Header.Set("ChatGPT-Account-Id", fresh.AccountID)
 	}
-	log.Printf("codex account %s: upstream rejected the access token (%s); retrying once with a refreshed token (refreshed_now=%t expires_at=%s)",
-		acct.label, summary, fresh.Refreshed, fresh.ExpiresAt.UTC().Format(time.RFC3339))
+	if logRecovery {
+		log.Printf("codex account %s: upstream rejected the access token (%s); retrying once with a refreshed token (refreshed_now=%t expires_at=%s)",
+			acct.label, summary, fresh.Refreshed, fresh.ExpiresAt.UTC().Format(time.RFC3339))
+	}
 	retryResp, err := client.Do(retry)
 	if err != nil {
 		return nil, false, err
 	}
 	if retryBody, rejected := bufferTokenRejection(retryResp); rejected {
-		log.Printf("codex account %s: upstream rejected the refreshed token too (%s)", acct.label, summarizeUpstreamError(retryBody, retryResp.StatusCode))
+		if logRecovery {
+			log.Printf("codex account %s: upstream rejected the refreshed token too (%s)", acct.label, summarizeUpstreamError(retryBody, retryResp.StatusCode))
+		}
 		return retryResp, true, nil
 	}
 	return retryResp, false, nil

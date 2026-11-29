@@ -22,10 +22,11 @@ const (
 	resetMissed     = "missed"
 	resetCancelled  = "cancelled"
 
-	resetEventLimit = 100
-	resetRetryDelay = 20 * time.Second
-	resetRetrySlack = 5 * time.Second
-	resetMinLead    = 30 * time.Second
+	resetEventLimit   = 100
+	resetRetryDelay   = 20 * time.Second
+	resetRetrySlack   = 5 * time.Second
+	resetMinLead      = 30 * time.Second
+	resetStateVersion = 2
 )
 
 var (
@@ -124,7 +125,7 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 	}()
 	m := &resetManager{
 		upstream: upstream, path: path, now: time.Now, unlock: unlock,
-		state: resetState{Version: 1, Schedules: []resetJob{}, Events: []resetEvent{}},
+		state: resetState{Version: resetStateVersion, Schedules: []resetJob{}, Events: []resetEvent{}},
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -136,12 +137,16 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 	if err := json.Unmarshal(data, &m.state); err != nil {
 		return nil, fmt.Errorf("decode reset state: %w", err)
 	}
-	if m.state.Version != 1 {
+	legacy := m.state.Version == 1
+	if !legacy && m.state.Version != resetStateVersion {
 		return nil, errors.New("unsupported reset state version")
 	}
 	ids := make(map[string]bool)
 	active := make(map[[2]string]bool)
 	for i, job := range m.state.Schedules {
+		if legacy && job.LastError != "" {
+			job.LastError = "Previous error details were not retained"
+		}
 		if job.active() && job.BeforeCount != nil && job.DispatchedAt == nil {
 			// Older state journaled a baseline before sending consume. Both a
 			// processing job and an armed retry with that baseline are unsafe to replay.
@@ -171,6 +176,18 @@ func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err
 	}
 	if len(m.state.Events) > resetEventLimit {
 		m.state.Events = m.state.Events[len(m.state.Events)-resetEventLimit:]
+	}
+	if legacy {
+		for i := range m.state.Events {
+			switch m.state.Events[i].Kind {
+			case "retry", "verifying", resetFailed:
+				m.state.Events[i].Message = "Previous event details were not retained"
+			}
+		}
+		m.state.Version = resetStateVersion
+		if err := m.saveLocked(); err != nil {
+			return nil, fmt.Errorf("redact legacy reset state: %w", err)
+		}
 	}
 	return m, nil
 }

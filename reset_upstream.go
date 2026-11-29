@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,22 +145,19 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	if method == http.MethodPost {
 		canReplay = isResetErrorBody
 	}
-	resp, _, err := u.proxy.doWithAuthRecoveryIf(u.client, a.acct, a.access, req, canReplay)
+	resp, _, err := u.proxy.doWithAuthRecoveryIf(u.client, a.acct, a.access, req, canReplay, false)
 	if err != nil {
 		return resetTransient("reset upstream request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		message := fmt.Sprintf("reset upstream returned HTTP %d", resp.StatusCode)
-		var rejected bool
-		if method == http.MethodPost {
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
-			rejected = err == nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && isResetErrorBody(data)
-			if detail := resetConsumeError(data, resp.Header.Get("Content-Type"), a.access); detail != "" {
-				message = detail
-			}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024+1))
+		code, parsed := resetErrorFields(data)
+		if readErr == nil && code != "" {
+			message += " (" + code + ")"
 		}
-		if rejected {
+		if method == http.MethodPost && readErr == nil && parsed && resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			return resetConsumeRejection{resp.StatusCode, message}
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
@@ -178,57 +176,33 @@ func (u *resetUpstream) request(ctx context.Context, a resetAccess, method, endp
 	return nil
 }
 
+var resetErrorCodePattern = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
+
 func isResetErrorBody(body []byte) bool {
-	if len(body) > 16*1024 {
-		return false
-	}
-	var parsed map[string]any
-	if json.Unmarshal(body, &parsed) != nil {
-		return false
-	}
-	for _, key := range []string{"error", "detail"} {
-		switch field := parsed[key].(type) {
-		case string:
-			if field != "" {
-				return true
-			}
-		case map[string]any:
-			if len(field) != 0 {
-				return true
-			}
-		}
-	}
-	return false
+	_, parsed := resetErrorFields(body)
+	return parsed
 }
 
-func resetConsumeError(body []byte, contentType string, access accessMaterial) string {
+func resetErrorFields(body []byte) (code string, parsedError bool) {
 	if len(body) > 16*1024 {
-		return ""
+		return "", false
 	}
-	var parsed map[string]any
-	var message string
-	if json.Unmarshal(body, &parsed) == nil {
-		for _, key := range []string{"message", "detail", "error"} {
-			if text, ok := parsed[key].(string); ok && text != "" {
-				message = text
-				break
-			}
-			if fields, ok := parsed[key].(map[string]any); ok {
-				if text, ok := fields["message"].(string); ok && text != "" {
-					message = text
-					break
-				}
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) != nil {
+		return "", false
+	}
+	for _, field := range [...]string{"error", "detail"} {
+		switch value := payload[field].(type) {
+		case string:
+			parsedError = parsedError || value != ""
+		case map[string]any:
+			parsedError = parsedError || len(value) != 0
+			if candidate, ok := value["code"].(string); ok && resetErrorCodePattern.MatchString(candidate) {
+				return candidate, true
 			}
 		}
-	} else if strings.HasPrefix(contentType, "text/plain") {
-		message = string(body)
 	}
-	for _, secret := range []string{access.AccessToken, access.AccountID} {
-		if secret != "" {
-			message = strings.ReplaceAll(message, secret, "[redacted]")
-		}
-	}
-	return redactTokenLikeText(message)
+	return "", parsedError
 }
 
 type resetCredit struct {
