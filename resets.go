@@ -102,14 +102,27 @@ type resetManager struct {
 	upstream *resetUpstream
 	path     string
 	now      func() time.Time
+	unlock   func()
 
 	mu    sync.Mutex
 	state resetState
 }
 
-func newResetManager(path string, upstream *resetUpstream) (*resetManager, error) {
+func newResetManager(path string, upstream *resetUpstream) (_ *resetManager, err error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("create reset state directory: %w", err)
+	}
+	unlock, err := tryLockResetState(path + ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("lock reset state: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			unlock()
+		}
+	}()
 	m := &resetManager{
-		upstream: upstream, path: path, now: time.Now,
+		upstream: upstream, path: path, now: time.Now, unlock: unlock,
 		state: resetState{Version: 1, Schedules: []resetJob{}, Events: []resetEvent{}},
 	}
 	data, err := os.ReadFile(path)
@@ -160,11 +173,15 @@ func newResetManager(path string, upstream *resetUpstream) (*resetManager, error
 	return m, nil
 }
 
+func (m *resetManager) close() {
+	if m.unlock != nil {
+		m.unlock()
+		m.unlock = nil
+	}
+}
+
 func (m *resetManager) saveLocked() error {
 	dir := filepath.Dir(m.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	f, err := os.CreateTemp(dir, ".reset-schedules.*.tmp") // mode 0600
 	if err != nil {
 		return err

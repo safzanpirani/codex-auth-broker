@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,7 @@ func newResetFixture(t *testing.T, ids ...string) *resetFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(m.close)
 	m.now = func() time.Time { return f.now }
 	f.m = m
 	f.proxy.resets = m
@@ -211,10 +213,12 @@ func (f *resetFixture) arm(input resetCreateInput) resetSchedule {
 
 func (f *resetFixture) restart() {
 	f.t.Helper()
+	f.m.close()
 	m, err := newResetManager(f.m.path, f.m.upstream)
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	f.t.Cleanup(m.close)
 	m.now = f.m.now
 	f.m, f.proxy.resets = m, m
 }
@@ -656,4 +660,25 @@ func TestResetSchedulerRejectsBadStateVersion(t *testing.T) {
 	if _, err := newResetManager(path, nil); err == nil {
 		t.Fatal("unsupported state version was accepted")
 	}
+}
+
+func TestResetSchedulerStateLockRefusesSecondOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "schedules.json")
+	first, err := newResetManager(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(first.close)
+	if second, err := newResetManager(path, nil); !errors.Is(err, errResetStateLocked) {
+		if second != nil {
+			second.close()
+		}
+		t.Fatalf("second owner was not refused: %v", err)
+	}
+	first.close()
+	second, err := newResetManager(path, nil)
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	t.Cleanup(second.close)
 }

@@ -164,6 +164,7 @@ func runServe(args []string) error {
 		if err != nil {
 			return err
 		}
+		defer proxy.resets.close()
 	}
 
 	mux := newServerMux(proxy)

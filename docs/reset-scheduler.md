@@ -13,6 +13,9 @@ The broker stores schedules and the last 100 events in `reset-schedules.json`
 beside the first auth file. Set `--reset-state-file` to use a different path.
 Keep that file private: it contains the full account and credit IDs, but no
 OAuth tokens. Keep the same state file when restarting or moving the broker.
+The broker holds an exclusive `<state-file>.lock` while running. This prevents
+another broker from opening the same state file; it does not coordinate
+independent files or standalone schedulers.
 
 ## Dashboard
 
