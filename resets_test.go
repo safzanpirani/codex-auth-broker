@@ -257,8 +257,13 @@ func TestResetSchedulerArmFireRedeem(t *testing.T) {
 	if latest := state.Events[0]; latest.Kind != resetRedeemed || latest.ScheduleID != job.ID {
 		t.Fatalf("latest event = %+v", latest)
 	}
-	if info, err := os.Stat(f.m.path); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("reset state is not private: %v, %v", info, err)
+	info, err := os.Stat(f.m.path)
+	if err != nil {
+		t.Fatalf("reset state missing: %v", err)
+	}
+	// Windows has no POSIX permission bits; Go reports every writable file as 0666.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("reset state is not private: mode %v", info.Mode().Perm())
 	}
 }
 
