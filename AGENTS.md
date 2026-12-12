@@ -53,6 +53,15 @@ OAuth login, while keeping the real refresh token local.
   sync. The current primary set is `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6-luna`, `gpt-5.5`, `gpt-5.4`,
   `gpt-5.4-mini`, and `gpt-5.3-codex`, with reasoning-effort suffixes where
   useful.
+- `defaultModelsClientVersion` (main.go) gates which models the upstream
+  catalog returns; an old value silently hides new families from `/v1/models`
+  (0.162.1 hid every gpt-6.2/6.3 model). Raise it to the current Codex CLI
+  version when a new model family ships.
+- Persistent mode (persistent.go) mirrors the official Codex CLI: wire effort
+  `disabled` plus developer messages built from the catalog's
+  `model_messages`. Never forward effort `persistent` or the hosted `clock`
+  tool upstream; the Codex backend rejects both with 400. Keep
+  `docs/responses-api.md` "Persistent mode" in sync with the code.
 
 ## Development
 
