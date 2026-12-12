@@ -118,6 +118,8 @@ gpt-5.3-codex
 
 Effort suffixes accept `low`/`medium`/`high`/`xhigh`, plus `max` on the GPT-6
 family (Astra, Sol, Sol 6.1, Luna) and the gpt-5.6 family (`ultra` is accepted as an alias and forwarded as `max`).
+`gpt-6.3-astra(persistent)` selects persistent mode; see
+[docs/responses-api.md](docs/responses-api.md#persistent-mode).
 
 The API key can be any dummy value unless you start the broker with
 `--api-key`.

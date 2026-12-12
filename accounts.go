@@ -139,6 +139,21 @@ func (p *accountPool) pick(now time.Time) (*account, error) {
 	return nil, errAllCoolingDown
 }
 
+// available returns an account that is not cooling down, starting from the
+// active one, without moving the active account or spending a recovery probe.
+// It is for metadata reads that must never take a real request's probe.
+func (p *accountPool) available(now time.Time) *account {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.accounts)
+	for i := range n {
+		if a := p.accounts[(p.active+i)%n]; a.available(now) {
+			return a
+		}
+	}
+	return nil
+}
+
 // preferred returns an available account, or the active one as a best-effort
 // fallback when every account is cooling down (used by non-billable calls like
 // the model-list fetch where trying anyway is harmless).

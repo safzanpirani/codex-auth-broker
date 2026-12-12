@@ -284,6 +284,7 @@ func (p *responsesProxy) normalizeWebSocketClientEvent(payload []byte, tracker *
 	}
 	event["stream"] = true
 	info := normalizeResponsesBody(event, p.cfg, tracker.request)
+	p.applyPersistentMode(tracker.request, event, info)
 	if stringField(event, "service_tier") == "priority" && tracker.account != nil && !p.accountSupportsTier(tracker.request.Context(), tracker.account, info.NormalizedModel, "priority") {
 		delete(event, "service_tier")
 	}

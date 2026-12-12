@@ -216,6 +216,9 @@ Compatibility normalizations:
 - `gpt-5.6-sol(ultra)` is forwarded as `reasoning.effort: "max"` — the Codex
   backend rejects wire-level `ultra`; in the official CLI it means max effort
   plus client-side proactive multi-agent delegation.
+- `gpt-6.3-astra(persistent)` is forwarded as `reasoning.effort: "disabled"` with
+  the catalog's persistent-mode developer messages, as the official CLI sends
+  persistent mode (see `docs/responses-api.md`).
 - `gpt-5.3-codex` is advertised by `/v1/models` and forwards as
   `model: "gpt-5.3-codex"`.
 - Native client reasoning, such as Pi sending `reasoning.effort`, is preserved

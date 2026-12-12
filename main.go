@@ -156,8 +156,9 @@ func runServe(args []string) error {
 		client: &http.Client{
 			Timeout: cfg.timeout,
 		},
-		limiter: newConcurrencyLimiter(cfg.maxConcurrent, defaultQueueWait),
-		keys:    keys,
+		limiter:    newConcurrencyLimiter(cfg.maxConcurrent, defaultQueueWait),
+		keys:       keys,
+		persistent: newPersistentState(),
 	}
 	if err := proxy.configureResetScheduler(); err != nil {
 		return err

@@ -41,6 +41,7 @@ func (p *responsesProxy) handleChatCompletions(w http.ResponseWriter, r *http.Re
 	}
 
 	info := normalizeResponsesBody(body, p.cfg, r)
+	p.applyPersistentMode(r, body, info)
 	logEntry.markRequest(body, info, r)
 	log.Printf("chat completions request model=%s normalized=%s service_tier=%s stream=%t prompt_cache_key=%t prompt_cache_retention=%s",
 		truncateLogField(info.Model, 256), truncateLogField(info.NormalizedModel, 256), info.ServiceTier, info.Stream,

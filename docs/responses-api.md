@@ -256,8 +256,9 @@ low
 medium
 high
 xhigh
-max    (GPT-6 and gpt-5.6 families only; gpt-5.4 and older reject it)
-ultra  (alias for max; wire-level "ultra" does not exist)
+max         (GPT-6 and gpt-5.6 families only; gpt-5.4 and older reject it)
+ultra       (alias for max; wire-level "ultra" does not exist)
+persistent  (gpt-6.3-astra persistent mode; other GPT-6 and gpt-5.6 models get max, older ones xhigh)
 ```
 
 `ultra` is accepted for convenience but is forwarded as `max`: the Codex
@@ -265,6 +266,27 @@ Responses endpoint rejects `reasoning.effort: "ultra"` even though the model
 catalog advertises it. In the official Codex CLI, ultra maps to `max` on the
 wire and additionally enables proactive multi-agent task delegation — a
 client-side behavior the broker does not replicate.
+
+### Persistent mode
+
+`persistent` (as `reasoning.effort` or a `gpt-6.3-astra(persistent)` model
+suffix, which outranks the client's own effort) lets GPT-6.3 Astra keep working
+on one task for hours. The broker sends it the way the official Codex CLI does:
+`reasoning.effort: "disabled"` on the wire, plus two developer messages after the
+caller's own system and developer items, both taken from the Codex model
+catalog: the persistent-mode instructions and a 24-hour turn budget with its
+deadline. A conversation (the client's `session-id` header, else its own
+conversation key) keeps the same deadline until it refreshes after 12 hours, so
+the prefix stays cacheable. A request that already carries a `<persistent_mode>`
+message gets no second copy. A request that continues a stored response
+(`previous_response_id`) gets the messages only the first time the broker sees
+that conversation, then only a deadline update after each refresh. When the
+catalog cannot be read, the request goes out with the effort alone, as the
+official CLI sends it with an empty template. The instructions mention Codex
+tools such as `send_message_to_user_async` and `update_up_next`; clients without
+them work, and the model falls back to plain commentary. Each upstream request
+still ends at the broker's `--timeout` (10 minutes by default); persistent work
+spans many tool-call turns, each a separate request.
 
 ## Fast Mode And Service Tiers
 

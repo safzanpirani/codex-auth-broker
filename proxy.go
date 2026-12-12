@@ -50,6 +50,8 @@ type responsesProxy struct {
 	liveCalls   liveCallStore
 	tierCatalog sync.Map // *account -> *accountTierCatalog
 	resets      *resetManager
+	// persistent caches persistent-mode instructions; nil disables injection.
+	persistent *persistentState
 }
 
 // dispatchFailure describes why the failover loop could not return a usable
@@ -75,6 +77,13 @@ type requestInfo struct {
 	PromptCacheRetentionSet bool
 	PromptCacheRetention    string
 	CompactionTrigger       bool
+	// Persistent marks a request sent in GPT-6.3 Astra persistent mode
+	// (reasoning.effort "persistent", sent upstream as "disabled").
+	Persistent bool
+	// PersistentSession identifies the conversation of a persistent request:
+	// the client's session-id header, else its own conversation key. Never the
+	// configured constant prompt cache key.
+	PersistentSession string
 }
 
 func (p *responsesProxy) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -175,6 +184,10 @@ type upstreamModel struct {
 	SupportedReasoningLevels []struct {
 		Effort string `json:"effort"`
 	} `json:"supported_reasoning_levels"`
+	ModelMessages *struct {
+		PersistentInstructions string                `json:"persistent_instructions"`
+		PersistentTurnBudget   *persistentTurnBudget `json:"persistent_turn_budget"`
+	} `json:"model_messages"`
 }
 
 // fetchUpstreamModelIDs calls the Codex models endpoint with the broker's
@@ -265,6 +278,7 @@ func (p *responsesProxy) handleResponses(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	info := normalizeResponsesBody(body, p.cfg, r)
+	p.applyPersistentMode(r, body, info)
 	logEntry.markRequest(body, info, r)
 	log.Printf("responses request model=%s normalized=%s service_tier=%s stream=%t prompt_cache_key=%t prompt_cache_retention=%s",
 		truncateLogField(info.Model, 256), truncateLogField(info.NormalizedModel, 256), info.ServiceTier, info.Stream,
@@ -682,12 +696,20 @@ func normalizeResponsesBody(body map[string]any, cfg config, r *http.Request) re
 		info.NormalizedModel = normalized
 		info.ReasoningEffort = effort
 		if effort != "" {
+			// An explicit "(persistent)" suffix outranks the effort a client
+			// sends from its own thinking setting.
+			if effort == persistentEffort {
+				if reasoning, ok := body["reasoning"].(map[string]any); ok {
+					reasoning["effort"] = persistentEffort
+				}
+			}
 			ensureReasoningEffort(body, effort)
 		}
 	}
 	if info.ReasoningEffort == "" {
 		info.ReasoningEffort = reasoningEffortFromBody(body)
 	}
+	resolvePersistentEffort(body, &info)
 	if retention := valueOr(stringField(body, "prompt_cache_retention"), stringField(body, "promptCacheRetention")); retention != "" {
 		info.PromptCacheRetentionSet = true
 		info.PromptCacheRetention = retention
@@ -699,6 +721,9 @@ func normalizeResponsesBody(body map[string]any, cfg config, r *http.Request) re
 	// Capture the conversation-stable key candidate before removeUnsupportedParams
 	// strips the session/conversation id fields (the backend 400s on them).
 	stableKey := stablePromptCacheKey(r, body)
+	if info.Persistent {
+		info.PersistentSession = valueOr(clientSessionID(r), stableKey)
+	}
 	removeUnsupportedParams(body, info.NormalizedModel)
 	normalizeInput(body)
 	info.CompactionTrigger = hasCompactionTrigger(body)
@@ -897,6 +922,9 @@ func normalizeReasoningEffort(value string) string {
 		// responses endpoint rejects it on the wire — it is a client-side
 		// delegation mode layered on top of "max".
 		return "max"
+	case persistentEffort:
+		// Resolved per model by resolvePersistentEffort.
+		return persistentEffort
 	default:
 		return ""
 	}
