@@ -50,10 +50,11 @@ var defaultModelPricing = map[string]modelPricing{
 	"gpt-6-sol":     {InputPerM: 2.00, CachedPerM: 0.20, CacheWritePerM: 2.00, OutputPerM: 10.00},
 	"gpt-6.1-sol":   {InputPerM: 2.00, CachedPerM: 0.10, CacheWritePerM: 2.00, OutputPerM: 10.00},
 	"gpt-6.1-terra": {InputPerM: 1.00, CachedPerM: 0.05, CacheWritePerM: 1.00, OutputPerM: 5.00},
-	// Provisional: GPT-6.2 list prices are unpublished, so each inherits its
-	// predecessor's. Update once OpenAI announces them.
-	"gpt-6.2-astra": {InputPerM: 10.00, CachedPerM: 1.00, CacheWritePerM: 10.00, OutputPerM: 50.00},
+	// GPT-6.3 Astra launched at GPT-6.2 Astra's list price (2026-12-11); GPT-6.2
+	// Sol's price is still unpublished, so it inherits GPT-6.1 Sol's.
+	"gpt-6.2-astra": {InputPerM: 8.00, CachedPerM: 0.40, CacheWritePerM: 8.00, OutputPerM: 40.00},
 	"gpt-6.2-sol":   {InputPerM: 2.00, CachedPerM: 0.10, CacheWritePerM: 2.00, OutputPerM: 10.00},
+	"gpt-6.3-astra": {InputPerM: 8.00, CachedPerM: 0.40, CacheWritePerM: 8.00, OutputPerM: 40.00},
 	"gpt-6-luna":    {InputPerM: 0.10, CachedPerM: 0.01, CacheWritePerM: 0.10, OutputPerM: 0.50},
 	"gpt-5.6":       longContextModelPricing(4.00, 0.40, 4.00, 20.00),
 	"gpt-5.6-sol":   longContextModelPricing(4.00, 0.40, 4.00, 20.00),
@@ -244,8 +245,8 @@ func estimateAPICostUSDForTier(table map[string]modelPricing, model, serviceTier
 }
 
 // isGPT6Model reports whether model belongs to the GPT-6 family (gpt-6-astra,
-// gpt-6-sol, gpt-6-luna, gpt-6.1-sol, gpt-6.1-terra, gpt-6.2-astra, gpt-6.2-sol
-// and their dated snapshots).
+// gpt-6-sol, gpt-6-luna, gpt-6.1-sol, gpt-6.1-terra, gpt-6.2-astra, gpt-6.2-sol,
+// gpt-6.3-astra and their dated snapshots).
 func isGPT6Model(model string) bool {
 	if model == "gpt-6" || strings.HasPrefix(model, "gpt-6-") {
 		return true

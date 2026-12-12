@@ -134,14 +134,15 @@ func (p *responsesProxy) handleModels(w http.ResponseWriter, r *http.Request) {
 }
 
 // modelContextWindows holds the default Codex context window per model, in
-// tokens. GPT-6.1 Sol and Terra default to 500K through Codex; GPT-6.2 Astra
-// and Sol are assumed to match until their catalog entries go live. The other
-// GPT-6 models stay at 272K. Models without an entry advertise no window.
+// tokens, as the Codex models catalog reports it. GPT-6.1 Sol and Terra and
+// GPT-6.2 Sol default to 500K through Codex; the other GPT-6 models default to
+// 272K. Models without an entry advertise no window.
 var modelContextWindows = map[string]int64{
 	"gpt-6.1-sol":   500_000,
 	"gpt-6.1-terra": 500_000,
-	"gpt-6.2-astra": 500_000,
 	"gpt-6.2-sol":   500_000,
+	"gpt-6.2-astra": 272_000,
+	"gpt-6.3-astra": 272_000,
 	"gpt-6-astra":   272_000,
 	"gpt-6-sol":     272_000,
 	"gpt-6-luna":    272_000,
@@ -953,7 +954,8 @@ func recordAppliedServiceTier(logEntry *pendingRequestLog, requested, applied st
 
 // ultrafastModels lists the models whose Codex backend serves the Ultrafast
 // tier (Pro 500 plan). Today GPT-6 Astra and GPT-6.1 Sol do; GPT-6.2 Astra and
-// Sol are expected to carry it. Extend this when another model gains the tier.
+// Sol are expected to carry it. GPT-6.3 Astra offers Fast but not Ultrafast.
+// Extend this when another model gains the tier.
 var ultrafastModels = []string{"gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"}
 
 func supportsUltrafast(model string) bool {

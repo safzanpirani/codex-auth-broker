@@ -37,7 +37,7 @@ const (
 	// param on the upstream codex/models endpoint. The upstream gates its model
 	// list on this value (older versions return an empty list), so we send a recent
 	// Codex CLI version to receive the full catalog.
-	defaultModelsClientVersion = "0.162.1"
+	defaultModelsClientVersion = "0.177.1"
 	// defaultUpstreamOriginator identifies the client to the Codex backend.
 	// Some models (e.g. gpt-5.6-luna) are allowlisted to the official CLI's
 	// originator and 404 for anything else, so we present as codex_cli_rs.

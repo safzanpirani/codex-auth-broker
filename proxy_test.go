@@ -897,7 +897,7 @@ func TestAuthorizedClient(t *testing.T) {
 
 func TestModelsAdvertiseContextWindows(t *testing.T) {
 	proxy := &responsesProxy{
-		cfg:      config{models: []string{"gpt-6.1-sol", "gpt-6.1-sol(max)", "gpt-6.1-sol-2026-10-01", "gpt-6.1-terra(high)", "gpt-6.2-astra(max)", "gpt-6.2-sol", "gpt-6-astra(high)", "gpt-6-luna", "gpt-5.5"}},
+		cfg:      config{models: []string{"gpt-6.1-sol", "gpt-6.1-sol(max)", "gpt-6.1-sol-2026-10-01", "gpt-6.1-terra(high)", "gpt-6.2-astra(max)", "gpt-6.2-sol", "gpt-6.3-astra(high)", "gpt-6-astra(high)", "gpt-6-luna", "gpt-5.5"}},
 		requests: newRequestLogStore(10),
 	}
 	w := httptest.NewRecorder()
@@ -908,7 +908,7 @@ func TestModelsAdvertiseContextWindows(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]float64{"gpt-6.1-sol": 500_000, "gpt-6.1-sol(max)": 500_000, "gpt-6.1-sol-2026-10-01": 500_000, "gpt-6.1-terra(high)": 500_000, "gpt-6.2-astra(max)": 500_000, "gpt-6.2-sol": 500_000, "gpt-6-astra(high)": 272_000, "gpt-6-luna": 272_000}
+	want := map[string]float64{"gpt-6.1-sol": 500_000, "gpt-6.1-sol(max)": 500_000, "gpt-6.1-sol-2026-10-01": 500_000, "gpt-6.1-terra(high)": 500_000, "gpt-6.2-astra(max)": 272_000, "gpt-6.2-sol": 500_000, "gpt-6.3-astra(high)": 272_000, "gpt-6-astra(high)": 272_000, "gpt-6-luna": 272_000}
 	for _, entry := range resp.Data {
 		id := entry["id"].(string)
 		window, known := want[id]
@@ -1005,7 +1005,7 @@ func TestUltrafastTierIsGatedToSupportedModels(t *testing.T) {
 			t.Fatalf("%s: info=%q body=%v, want ultrafast", model, info.ServiceTier, body["service_tier"])
 		}
 	}
-	for _, model := range []string{"gpt-6-sol", "gpt-6-luna", "gpt-5.5"} {
+	for _, model := range []string{"gpt-6-sol", "gpt-6-luna", "gpt-6.3-astra", "gpt-5.5"} {
 		body := map[string]any{"model": model, "input": "hi", "service_tier": "ultrafast"}
 		info := normalizeResponsesBody(body, config{}, req)
 		if info.ServiceTier != "" {
