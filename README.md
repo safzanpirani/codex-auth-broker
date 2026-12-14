@@ -732,8 +732,10 @@ probe it.
 
 ## Limitations
 
-- Chat Completions currently supports one choice (`n: 1`), text/image/file
-  input, function tools, and text output. Audio and custom tools are rejected.
+- Chat Completions currently supports one choice (`n: 1`), text/image/file/audio
+  input, function tools, and text output. Audio output and custom tools are
+  rejected. Audio input reaches only models that accept it upstream
+  (gpt-6.3-astra); other models answer 400.
 - Chat max-token aliases are accepted for SDK compatibility but stripped
   because the Codex backend rejects them.
 - Responses WebSocket connections inherit the upstream 60-minute connection

@@ -330,6 +330,40 @@ func TestTranslateChatCompletionsRejectsMultipleChoices(t *testing.T) {
 	}
 }
 
+func TestTranslateChatCompletionsInputAudio(t *testing.T) {
+	audioMessage := func(format string) map[string]any {
+		return map[string]any{
+			"model": "gpt-6.3-astra",
+			"messages": []any{
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "text", "text": "Transcribe this."},
+						map[string]any{
+							"type":        "input_audio",
+							"input_audio": map[string]any{"data": "UklGRg==", "format": format},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	body, _, err := translateChatCompletionsBody(audioMessage("MP3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := body["input"].([]any)[0].(map[string]any)["content"].([]any)
+	audio := content[1].(map[string]any)
+	if audio["type"] != "input_audio" || audio["audio_url"] != "data:audio/mpeg;base64,UklGRg==" || len(audio) != 2 {
+		t.Fatalf("translated audio = %#v", audio)
+	}
+
+	if _, _, err := translateChatCompletionsBody(audioMessage("flac")); err == nil || !strings.Contains(err.Error(), `format "flac"`) {
+		t.Fatalf("error = %v, want unsupported format error", err)
+	}
+}
+
 func TestHandleChatCompletionsPreservesInstructionOrder(t *testing.T) {
 	upstreamRequests := make(chan map[string]any, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

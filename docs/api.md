@@ -305,7 +305,9 @@ Supported compatibility surface:
 - Non-streaming `chat.completion` objects and streaming
   `chat.completion.chunk` SSE with `[DONE]`.
 - `system`, `developer`, `user`, `assistant`, and `tool` messages.
-- Text, image URL/data URL, and file input content.
+- Text, image URL/data URL, file, and audio (`input_audio` with `data` and
+  `format` wav, mp3, m4a, webm or ogg) input content. Audio becomes a Responses
+  `input_audio` data URL; models without audio input answer 400 upstream.
 - Function tools, forced function choices, parallel tool calls, and tool
   result history.
 - `response_format` text, JSON object, and JSON schema output.
@@ -319,7 +321,7 @@ Supported compatibility surface:
 Current boundaries:
 
 - Only `n: 1` is supported.
-- Audio input/output and custom tools are rejected.
+- Audio output and custom tools are rejected.
 - Sampling fields accepted by the Responses backend are forwarded. Chat-only
   controls with no Codex Responses equivalent, including max-token aliases,
   are ignored or stripped.

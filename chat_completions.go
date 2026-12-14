@@ -598,7 +598,14 @@ func translateChatMessageContent(value any, textType string, allowMedia bool) ([
 				}
 				parts = append(parts, translated)
 			case "input_audio":
-				return nil, errors.New("audio input is not supported by the Codex Responses backend")
+				if !allowMedia {
+					return nil, errors.New("audio content is only supported on user messages")
+				}
+				translated, err := translateChatInputAudio(part["input_audio"], index)
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, translated)
 			default:
 				return nil, fmt.Errorf("unsupported content part type %q", partType)
 			}
@@ -609,6 +616,39 @@ func translateChatMessageContent(value any, textType string, allowMedia bool) ([
 	default:
 		return nil, errors.New("content must be a string or an array")
 	}
+}
+
+// chatAudioMIMETypes maps Chat Completions input_audio formats to the MIME types
+// the Codex Responses backend accepts in an input_audio data URL.
+var chatAudioMIMETypes = map[string]string{
+	"wav":  "audio/wav",
+	"mp3":  "audio/mpeg",
+	"m4a":  "audio/mp4",
+	"mp4":  "audio/mp4",
+	"webm": "audio/webm",
+	"ogg":  "audio/ogg",
+}
+
+// translateChatInputAudio converts {data, format} into the Responses input_audio
+// part. Models without audio input are rejected by the upstream backend.
+func translateChatInputAudio(value any, index int) (map[string]any, error) {
+	audio, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("content part %d input_audio must be an object", index)
+	}
+	data := stringField(audio, "data")
+	if data == "" {
+		return nil, fmt.Errorf("content part %d input_audio.data is required", index)
+	}
+	format := strings.ToLower(stringField(audio, "format"))
+	mime, ok := chatAudioMIMETypes[format]
+	if !ok {
+		return nil, fmt.Errorf("content part %d input_audio.format %q is not supported; use wav, mp3, m4a, webm, or ogg", index, format)
+	}
+	return map[string]any{
+		"type":      "input_audio",
+		"audio_url": "data:" + mime + ";base64," + data,
+	}, nil
 }
 
 func chatTextOnlyContent(value any) (string, error) {

@@ -156,7 +156,10 @@ prompts; a zero `cached_tokens` value on the first request is expected.
 ## Supported Surface
 
 - Roles: `system`, `developer`, `user`, `assistant`, and `tool`.
-- Input: text, image URL/data URL, and file content parts.
+- Input: text, image URL/data URL, file, and audio content parts. Audio parts
+  (`input_audio` with base64 `data` and `format` wav, mp3, m4a, webm or ogg)
+  become Responses `input_audio` data URLs; only models with audio input
+  (gpt-6.3-astra) accept them, others answer 400 upstream.
 - Output: text/refusal and function tool calls.
 - Tools: function tools and the legacy `functions` form.
 - Structured output: `text`, `json_object`, and `json_schema`
@@ -167,8 +170,7 @@ prompts; a zero `cached_tokens` value on the first request is expected.
 Current limits:
 
 - `n` must be omitted or set to `1`.
-- Audio input/output and custom tools are not supported by this translation
-  layer.
+- Audio output and custom tools are not supported by this translation layer.
 - Chat-only parameters without a Codex Responses equivalent may be ignored or
   stripped. Max-token aliases are accepted but not enforced because the Codex
   backend rejects them.
