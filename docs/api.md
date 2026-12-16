@@ -135,7 +135,15 @@ reset.
 
 ## `GET /v1/models`
 
-Returns configured model ids in OpenAI list format.
+OpenAI-compatible clients receive `{"object":"list","data":[...]}`. The broker
+uses the configured IDs when `--models` is set. Otherwise it derives the list
+from the upstream Codex catalog.
+
+Codex CLI 0.177.4 sends `?client_version=...` and expects a `models` array of
+Codex `ModelInfo` records. Builds through `dab5ebc` return the OpenAI list even
+with that query parameter. A client can fail to refresh its catalog but still
+generate with a configured model. Check the response shape before diagnosing
+an authentication failure.
 
 GPT-6 family entries also carry the default Codex context window as both
 `context_window` and `context_length`. Effort-suffixed ids and dated snapshots

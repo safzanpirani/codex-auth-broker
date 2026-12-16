@@ -164,11 +164,14 @@ Models:
 curl -fsS http://127.0.0.1:8317/v1/models
 ```
 
-By default `/v1/models` proxies the live Codex model catalog (each usable slug
-plus its `slug(effort)` reasoning variants) fetched with the broker's stored
-auth, so new models appear automatically as the Codex backend adds them. It
-returns `502` if that upstream fetch fails. Set `--models` /
+By default `/v1/models` fetches the live Codex model catalog with the broker's
+stored auth. OpenAI-compatible clients receive each usable slug and its
+`slug(effort)` variants in `{"object":"list","data":[...]}` format. The broker
+returns `502` if the upstream fetch fails. Set `--models` or
 `CODEX_AUTH_BROKER_MODELS` to serve a fixed list instead.
+
+The Codex CLI can report a catalog refresh error even when generation works.
+See [model discovery](docs/api.md#get-v1models) for the response formats.
 
 Fast/priority requests validate the selected account's live `service_tiers`
 before submission (including failover, WebSocket hints/events, and compaction).
