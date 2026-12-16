@@ -278,7 +278,7 @@ func TestWebSocketTurnTrackerRecordsFailedTerminalStatus(t *testing.T) {
 			tracker := &webSocketTurnTracker{proxy: proxy, request: request}
 			tracker.begin(map[string]any{"model": "gpt-5.5", "input": []any{}}, requestInfo{NormalizedModel: "gpt-5.5", Stream: true})
 
-			if reconnect := tracker.observeServerEvent([]byte(tt.event)); reconnect != tt.wantReconnect {
+			if reconnect, _ := tracker.observeServerEvent([]byte(tt.event)); reconnect != tt.wantReconnect {
 				t.Fatalf("reconnect = %t, want %t", reconnect, tt.wantReconnect)
 			}
 			snapshot := store.snapshot(10)

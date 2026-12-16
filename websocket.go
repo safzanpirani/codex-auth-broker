@@ -83,7 +83,10 @@ func (p *responsesProxy) handleResponsesWebSocket(w http.ResponseWriter, r *http
 	upstream.SetReadLimit(maxRequestBodyBytes)
 
 	log.Printf("responses websocket connected account=%s", acct.label)
-	tracker := &webSocketTurnTracker{proxy: p, request: r.WithContext(ctx), account: acct}
+	stopping, _ := ctx.Value(serverDrainKey{}).(<-chan struct{})
+	socket := p.activity.openSocket(stopping)
+	defer socket.disconnect()
+	tracker := &webSocketTurnTracker{proxy: p, request: r.WithContext(ctx), account: acct, socket: socket}
 	errorsCh := make(chan error, 2)
 	go func() {
 		errorsCh <- p.copyWebSocketClientToUpstream(ctx, downstream, upstream, tracker)
@@ -92,7 +95,20 @@ func (p *responsesProxy) handleResponsesWebSocket(w http.ResponseWriter, r *http
 		errorsCh <- copyWebSocketUpstreamToClient(ctx, upstream, downstream, tracker)
 	}()
 
-	err = <-errorsCh
+	select {
+	case err = <-errorsCh:
+	case <-stopping:
+		select {
+		case err = <-errorsCh:
+		case <-ctx.Done():
+			err = <-errorsCh
+		case <-socket.drain():
+			// Write the restart frame before canceling the read pump. Canceling
+			// first would tear down the transport without a WebSocket close code.
+			_ = downstream.Close(websocket.StatusServiceRestart, "broker restarting")
+			err = <-errorsCh
+		}
+	}
 	forced := ctx.Err() != nil
 	cancel()
 	if forced {
@@ -248,6 +264,9 @@ func (p *responsesProxy) copyWebSocketClientToUpstream(ctx context.Context, down
 			if err != nil {
 				return fmt.Errorf("invalid response.create event: %w", err)
 			}
+			if payload == nil { // A restart won admission; the owner sends 1012.
+				continue
+			}
 		}
 		if err := upstream.Write(ctx, typ, payload); err != nil {
 			return err
@@ -261,12 +280,15 @@ func copyWebSocketUpstreamToClient(ctx context.Context, upstream, downstream *we
 		if err != nil {
 			return err
 		}
-		shouldReconnect := false
+		var shouldReconnect, terminal bool
 		if typ == websocket.MessageText {
-			shouldReconnect = tracker.observeServerEvent(payload)
+			shouldReconnect, terminal = tracker.observeServerEvent(payload)
 		}
 		if err := downstream.Write(ctx, typ, payload); err != nil {
 			return err
+		}
+		if terminal {
+			tracker.socket.delivered()
 		}
 		if shouldReconnect {
 			return errors.New("upstream account rate-limited; reconnect to fail over")
@@ -279,8 +301,17 @@ func (p *responsesProxy) normalizeWebSocketClientEvent(payload []byte, tracker *
 	if err := json.Unmarshal(payload, &event); err != nil {
 		return nil, err
 	}
-	if stringField(event, "type") != "response.create" {
+	kind := stringField(event, "type")
+	if kind != "response.create" {
+		if kind == "response.steer" || kind == "response.cancel" {
+			tracker.mu.Lock()
+			tracker.controls++
+			tracker.mu.Unlock()
+		}
 		return payload, nil
+	}
+	if !tracker.socket.startTurn() {
+		return nil, nil
 	}
 	event["stream"] = true
 	info := normalizeResponsesBody(event, p.cfg, tracker.request)
@@ -312,13 +343,18 @@ type webSocketTurnTracker struct {
 	proxy        *responsesProxy
 	request      *http.Request
 	account      *account
+	socket       *responseSocket
 	pending      *pendingRequestLog
 	completedKey string
+	createID     string
+	controls     int
 }
 
 func (t *webSocketTurnTracker) begin(body map[string]any, info requestInfo) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.createID = stringField(body, "event_id")
+	t.controls = 0
 	if t.pending != nil {
 		t.pending.markError(http.StatusBadGateway, "another response.create arrived before the previous response completed")
 		t.pending.finish()
@@ -335,14 +371,14 @@ func (t *webSocketTurnTracker) begin(body map[string]any, info requestInfo) {
 	}
 }
 
-func (t *webSocketTurnTracker) observeServerEvent(payload []byte) bool {
+func (t *webSocketTurnTracker) observeServerEvent(payload []byte) (reconnect, terminal bool) {
 	var event map[string]any
 	if json.Unmarshal(payload, &event) != nil {
-		return false
+		return false, false
 	}
 	kind := stringField(event, "type")
-	if kind != "response.completed" && kind != "response.done" && kind != "response.incomplete" && kind != "response.failed" && kind != "error" {
-		return false
+	if kind != "response.completed" && kind != "response.done" && kind != "response.incomplete" && kind != "response.failed" && kind != "response.cancelled" && kind != "error" {
+		return false, false
 	}
 	rateLimited := kind == "error" && webSocketEventStatus(event) == http.StatusTooManyRequests
 	if rateLimited && t.account != nil {
@@ -354,8 +390,18 @@ func (t *webSocketTurnTracker) observeServerEvent(payload []byte) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// A rejected steer or cancel need not end the generation. Forward the
+	// error, but keep waiting for its terminal event even with logging off.
+	if kind == "error" && t.controls > 0 && !rateLimited && webSocketEventStatus(event) < 500 {
+		detail, _ := event["error"].(map[string]any)
+		if id := stringField(detail, "event_id"); id == "" || id != t.createID {
+			t.controls--
+			return false, false
+		}
+	}
+	t.controls = 0
 	if t.pending == nil {
-		return rateLimited
+		return rateLimited, true
 	}
 	response, _ := event["response"].(map[string]any)
 	if response != nil {
@@ -375,7 +421,7 @@ func (t *webSocketTurnTracker) observeServerEvent(payload []byte) bool {
 	}
 	t.pending.finish()
 	t.pending = nil
-	return rateLimited
+	return rateLimited, true
 }
 
 func (t *webSocketTurnTracker) finishOpen(_ error) {

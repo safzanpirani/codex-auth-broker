@@ -11,9 +11,31 @@ Returns process health:
   "status": "ok",
   "version": "dev",
   "commit": "",
-  "mode": "responses-proxy"
+  "mode": "responses-proxy",
+  "concurrency": {
+    "max_concurrent": 8,
+    "in_flight": 2,
+    "queued": 0,
+    "active_generations": 1,
+    "open_websockets": 2,
+    "idle_websockets": 1,
+    "live_websockets": 0
+  }
 }
 ```
+
+`in_flight` counts occupied limiter slots, including idle WebSockets. When the
+limiter is off, its three counters stay at zero. The activity counts still work:
+
+- `active_generations` counts admitted HTTP Responses, chat and image dispatches
+  plus WebSocket `response.create` turns until the broker writes the terminal
+  event to the client or the connection ends. A quiet stream still counts.
+- `open_websockets` counts upgraded Responses and GPT-Live connections.
+- `idle_websockets` counts Responses connections between turns.
+- `live_websockets` counts GPT-Live control connections. The broker does not
+  retire them as idle between messages.
+
+These counters are observations, not a reservation against new traffic.
 
 ## `GET /dashboard`
 

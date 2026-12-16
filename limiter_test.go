@@ -144,7 +144,14 @@ func TestChatCompletionsConcurrencyLimitReturns429AfterQueueWait(t *testing.T) {
 }
 
 func TestResponsesConcurrencyLimitQueuesThenServes(t *testing.T) {
+	started, finish := make(chan struct{}), make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte(strings.Join([]string{
 			"event: response.completed",
@@ -194,6 +201,16 @@ func TestResponsesConcurrencyLimitQueuesThenServes(t *testing.T) {
 
 	proxy.limiter.release()
 	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream did not start")
+	}
+	active := proxy.concurrencyStats()["active_generations"]
+	close(finish)
+	if active != 1 {
+		t.Fatalf("active generations = %v during HTTP dispatch", active)
+	}
+	select {
 	case recorder := <-done:
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("queued request status = %d, body = %s", recorder.Code, recorder.Body.String())
@@ -201,8 +218,8 @@ func TestResponsesConcurrencyLimitQueuesThenServes(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("queued request did not complete after release")
 	}
-	stats := proxy.limiter.stats()
-	if stats["in_flight"] != 0 || stats["queued"].(int64) != 0 {
+	stats := proxy.concurrencyStats()
+	if stats["in_flight"] != 0 || stats["queued"].(int64) != 0 || stats["active_generations"] != 0 {
 		t.Fatalf("stats after completion = %#v, want released slot", stats)
 	}
 }

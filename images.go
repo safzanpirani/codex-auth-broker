@@ -646,7 +646,7 @@ func (p *responsesProxy) buildImageResponsesBody(req imageGenerationRequest) map
 }
 
 func (p *responsesProxy) generateOneImage(r *http.Request, imageReq imageGenerationRequest, index int, logEntry *pendingRequestLog) (imageGenerationResult, *dispatchFailure) {
-	release, fail := p.acquireUpstreamSlot(r.Context())
+	release, fail := p.acquireGeneration(r.Context())
 	if fail != nil {
 		return imageGenerationResult{}, fail
 	}
@@ -677,7 +677,7 @@ func (p *responsesProxy) generateOneImage(r *http.Request, imageReq imageGenerat
 }
 
 func (p *responsesProxy) streamOneImage(w http.ResponseWriter, r *http.Request, imageReq imageGenerationRequest, logEntry *pendingRequestLog, eventPrefix string) {
-	release, fail := p.acquireUpstreamSlot(r.Context())
+	release, fail := p.acquireGeneration(r.Context())
 	if fail != nil {
 		p.writeDispatchFailure(w, logEntry, fail)
 		return

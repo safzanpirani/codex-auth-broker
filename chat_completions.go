@@ -58,7 +58,7 @@ func (p *responsesProxy) handleChatCompletions(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	release, limitFail := p.acquireUpstreamSlot(r.Context())
+	release, limitFail := p.acquireGeneration(r.Context())
 	if limitFail != nil {
 		p.writeDispatchFailure(w, logEntry, limitFail)
 		return

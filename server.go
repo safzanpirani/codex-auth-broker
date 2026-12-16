@@ -14,6 +14,7 @@ const defaultShutdownTimeout = 30 * time.Second
 const shutdownCleanupTimeout = 5 * time.Second
 
 type serverWorkContextKey struct{}
+type serverDrainKey struct{}
 
 // Track handlers as well as net/http connections: Shutdown does not wait for
 // hijacked WebSockets. Admission and draining share a lock to avoid late adds.
@@ -21,6 +22,7 @@ type serverRequests struct {
 	mu       sync.Mutex
 	draining bool
 	active   int
+	stopping chan struct{}
 	done     chan struct{}
 }
 
@@ -54,6 +56,9 @@ func (s *serverRequests) drain() <-chan struct{} {
 	defer s.mu.Unlock()
 	if !s.draining {
 		s.draining = true
+		if s.stopping != nil {
+			close(s.stopping)
+		}
 		if s.active == 0 {
 			close(s.done)
 		}
@@ -76,7 +81,8 @@ func webSocketSessionContext(r *http.Request) (context.Context, context.CancelFu
 func serveHTTP(stop context.Context, server *http.Server, listener net.Listener, timeout time.Duration) error {
 	work, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
-	requests := &serverRequests{done: make(chan struct{})}
+	requests := &serverRequests{done: make(chan struct{}), stopping: make(chan struct{})}
+	work = context.WithValue(work, serverDrainKey{}, (<-chan struct{})(requests.stopping))
 	server.Handler = requests.wrap(server.Handler, work)
 	server.BaseContext = func(net.Listener) context.Context { return work }
 	served := make(chan error, 1)

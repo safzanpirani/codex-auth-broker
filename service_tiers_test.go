@@ -162,7 +162,8 @@ func TestServiceTierCatalogCancellationAndWebSocket(t *testing.T) {
 	if <-done {
 		t.Error("unsupported tier accepted")
 	}
-	tracker := &webSocketTurnTracker{proxy: proxy, account: acct, request: httptest.NewRequest(http.MethodGet, "/v1/responses", nil)}
+	tracker := &webSocketTurnTracker{proxy: proxy, account: acct, request: httptest.NewRequest(http.MethodGet, "/v1/responses", nil), socket: proxy.activity.openSocket(nil)}
+	defer tracker.socket.disconnect()
 	payload, err := proxy.normalizeWebSocketClientEvent([]byte(`{"type":"response.create","model":"gpt-5.5(high)","serviceTier":"fast","input":"hi"}`), tracker)
 	if err != nil {
 		t.Fatal(err)

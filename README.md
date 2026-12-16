@@ -577,9 +577,13 @@ More detail: `docs/linux-systemd.md`.
 
 ### Graceful shutdown
 
-On Ctrl-C or SIGTERM, the broker stops accepting new requests and waits up to
-30 seconds for admitted requests and WebSocket sessions to finish. Set
-`--shutdown-timeout` / `CODEX_AUTH_BROKER_SHUTDOWN_TIMEOUT` to change that period;
+On Ctrl-C or SIGTERM, the broker stops accepting new requests. Idle Responses
+WebSockets receive close code `1012` (service restart). The broker lets active
+turns write their terminal response before closing those sockets. Clients must
+reconnect for another turn. Ordinary pauses never trigger a close. HTTP work
+and GPT-Live control sessions retain their usual drain behavior. The entire
+drain shares one deadline of 30 seconds. Change it with `--shutdown-timeout`
+or `CODEX_AUTH_BROKER_SHUTDOWN_TIMEOUT`;
 `0` cancels immediately. At the deadline it cancels remaining upstream work and
 closes connections, with up to five additional seconds for handler cleanup and
 request metadata recording. Interrupted requests can still require a client retry.
@@ -628,8 +632,8 @@ Responses and Chat Completions dispatches, and Responses WebSocket sessions.
   than failing immediately. Queued requests respect client disconnects.
 - If the queue wait expires the broker returns `429` with a `Retry-After`
   header and the standard error envelope.
-- `GET /healthz` reports the live state under `concurrency`:
-  `{"max_concurrent": 8, "in_flight": 2, "queued": 0}`.
+- `GET /healthz` reports occupied slots (`in_flight`) separately from active
+  generations and idle sockets. See [the counter definitions](docs/api.md#get-healthz).
 
 ## Multi-Account Failover
 

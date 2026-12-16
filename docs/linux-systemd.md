@@ -36,11 +36,14 @@ journalctl --user -u codex-auth-broker.service -f
 curl -fsS http://127.0.0.1:8317/healthz
 ```
 
-Before a planned restart, check `concurrency.in_flight` and `concurrency.queued`
-in `/healthz`. Wait for both to reach zero to avoid interrupting clients. An
-open Responses WebSocket holds a slot between turns, even while the model is
-idle. After restarting, check the reported `commit` and confirm that a client
-can complete a request.
+Before a planned restart, pause incoming work and check `/healthz`. For no
+disconnects, wait for `concurrency.in_flight`, `queued` and `open_websockets`
+to reach zero. If clients can reconnect, wait for `active_generations`,
+`queued` and `live_websockets` to reach zero and account for any remaining
+slots. An idle Responses socket still holds a slot. A restart sends it close
+code `1012`. A turn already in progress gets to send its final event first,
+subject to the shutdown deadline. Never infer idleness from silence. Verify
+the new `commit` and a real client request after restart.
 
 Stopping or restarting the service sends SIGTERM. The broker closes its listener
 and drains admitted HTTP requests and WebSocket sessions for up to 30 seconds,

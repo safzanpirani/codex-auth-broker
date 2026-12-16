@@ -43,7 +43,8 @@ type responsesProxy struct {
 	client   *http.Client
 	// limiter is the global semaphore around upstream Codex calls. nil means
 	// unlimited; all its methods are nil-safe.
-	limiter *concurrencyLimiter
+	limiter  *concurrencyLimiter
+	activity brokerActivity
 	// keys resolves bearer tokens to named clients. nil falls back to an
 	// implicit registry built from cfg.apiKey (see registry()).
 	keys        *keyRegistry
@@ -95,7 +96,7 @@ func (p *responsesProxy) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"mode":               "responses-proxy",
 		"accounts_total":     totalAccounts,
 		"accounts_available": availableAccounts,
-		"concurrency":        p.limiter.stats(),
+		"concurrency":        p.concurrencyStats(),
 	})
 }
 
@@ -295,7 +296,7 @@ func (p *responsesProxy) handleResponses(w http.ResponseWriter, r *http.Request)
 		writeProxyError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	release, limitFail := p.acquireUpstreamSlot(r.Context())
+	release, limitFail := p.acquireGeneration(r.Context())
 	if limitFail != nil {
 		p.writeDispatchFailure(w, logEntry, limitFail)
 		return

@@ -371,6 +371,8 @@ func (p *responsesProxy) handleLiveWebSocket(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer downstream.CloseNow()
+	p.activity.addLive(1)
+	defer p.activity.addLive(-1)
 	ctx, cancel := webSocketSessionContext(r)
 	defer cancel()
 	ctx, expire := context.WithDeadline(ctx, call.expires)
