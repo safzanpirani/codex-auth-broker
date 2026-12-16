@@ -107,9 +107,11 @@ Example entry:
 ```
 
 The request log stores a short SHA-256 fingerprint instead of the raw prompt
-cache key. It deliberately does not store prompt text, completion text,
-request bodies, access tokens, refresh tokens, or bearer keys. Set
-`--request-log-limit 0` to disable it.
+cache key. If the request ID equals the key, history shows the fingerprint in
+both fields. Loading older entries sanitizes this fallback in memory without
+rewriting existing JSONL files. Protect old log files accordingly. The broker
+does not retain prompt text, completion text, request bodies, access tokens,
+refresh tokens or bearer keys. Set `--request-log-limit 0` to disable history.
 
 Expand a request to see `cache`. `images` counts image blocks in this request only. `first_image_item` is the one-based input position of the first image when present. `chained` means the client supplied a previous response ID. `reset` marks a full request after a completed turn with the same nonempty cache key on the same WebSocket. It does not imply a cache miss. Reconnects start a new observation window.
 

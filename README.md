@@ -292,12 +292,11 @@ every time. The broker forwards the client's `session-id` (or legacy
 resolved `prompt_cache_key`, which matches what the Codex CLI sends for a root
 thread. The `thread-id` and `x-codex-turn-state` headers pass through, and the
 broker returns the upstream `x-codex-turn-state` on HTTP Responses so a client
-can replay it within a turn. A Responses WebSocket sets `session-id` once, at
-the handshake, before the broker has seen any `prompt_cache_key`. Turns on one
-socket share its cache either way. A new socket, including a reconnect after
-the 60-minute limit, hits the earlier cache only with the same `session-id`.
-WebSocket clients should therefore send their own `session-id` header; without
-one the broker uses `--prompt-cache-key` when it is set.
+can replay it within a turn. A Responses WebSocket sets `session-id` once at
+the handshake, before the broker sees a `prompt_cache_key`. Send a stable
+`session-id` header across reconnects. Without one the broker uses
+`--prompt-cache-key` when set. The same session ID does not guarantee a cache
+hit if the client changes earlier messages or drops images.
 
 The broker strips the legacy `prompt_cache_retention` field. For the GPT-6
 family (Astra, Sol, Sol 6.1, Luna),
@@ -308,12 +307,15 @@ model.
 
 OpenAI documents GPT-5.5 and GPT-5.4 as supporting extended prompt retention for
 up to 24 hours; GPT-5.6 instead uses a 30-minute minimum lifetime and may retain
-entries longer. On 2026-10-20 OpenAI's Codex lead announced that Codex keeps the
-prompt cache indefinitely for signed-in ChatGPT accounts, so resuming an old
-conversation through the broker hits the cache as long as its `session-id`
-matches. The response still reports `"prompt_cache_retention": "24h"`. Verify
-actual reuse with `usage.input_tokens_details.cached_tokens` on Responses or
-`usage.prompt_tokens_details.cached_tokens` on Chat Completions.
+entries longer. Verify actual reuse with `usage.input_tokens_details.cached_tokens`
+on Responses or `usage.prompt_tokens_details.cached_tokens` on Chat Completions.
+
+To investigate a drop, expand a row in the dashboard's request history. Compare
+`cached_tokens` with `input_tokens` and check the [cache diagnostics](docs/api.md#get-dashboardapirequests).
+`cache.images` counts only images sent in that request. A chained turn may send
+none even when the conversation contains images. `cache.reset` marks a full
+resend on the same socket. A reconnect can also cause a full resend without
+that flag. Compare `cache.prefix` only within one broker process.
 
 Cache hits are visible in Responses usage as:
 

@@ -36,6 +36,12 @@ journalctl --user -u codex-auth-broker.service -f
 curl -fsS http://127.0.0.1:8317/healthz
 ```
 
+Before a planned restart, check `concurrency.in_flight` and `concurrency.queued`
+in `/healthz`. Wait for both to reach zero to avoid interrupting clients. An
+open Responses WebSocket holds a slot between turns, even while the model is
+idle. After restarting, check the reported `commit` and confirm that a client
+can complete a request.
+
 Stopping or restarting the service sends SIGTERM. The broker closes its listener
 and drains admitted HTTP requests and WebSocket sessions for up to 30 seconds,
 then cancels remaining work and allows five seconds for cleanup. The bundled
