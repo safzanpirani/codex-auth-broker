@@ -36,14 +36,21 @@ journalctl --user -u codex-auth-broker.service -f
 curl -fsS http://127.0.0.1:8317/healthz
 ```
 
-Before a planned restart, pause incoming work and check `/healthz`. For no
-disconnects, wait for `concurrency.in_flight`, `queued` and `open_websockets`
-to reach zero. If clients can reconnect, wait for `active_generations`,
-`queued` and `live_websockets` to reach zero and account for any remaining
-slots. An idle Responses socket still holds a slot. A restart sends it close
-code `1012`. A turn already in progress gets to send its final event first,
-subject to the shutdown deadline. Never infer idleness from silence. Verify
-the new `commit` and a real client request after restart.
+Before a planned restart, pause incoming work and check [the live counters](api.md#get-healthz).
+Use the running binary's fields. Missing fields do not mean zero.
+
+- **First upgrade from an older broker:** if `active_generations` is absent, wait for
+  `in_flight` and `queued` to reach zero with the limiter enabled. With no limiter,
+  confirm client activity separately. The old process controls this shutdown.
+- **No disconnects:** wait for `in_flight`, `queued`, `active_generations` and
+  `open_websockets` to reach zero. Keep new work paused until the restart completes.
+- **Reconnect allowed:** wait for `active_generations`, `queued` and `live_websockets`
+  to reach zero. Account for any remaining slots. Idle Responses sockets receive close
+  code `1012`. Active turns can send their terminal event until the shutdown deadline.
+  Silence alone does not establish idleness. Clients must reconnect for another turn.
+
+Keep the previous binary until the new `commit` and a real client request both check
+out. For multiple instances, verify one before restarting the next.
 
 Stopping or restarting the service sends SIGTERM. The broker closes its listener
 and drains admitted HTTP requests and WebSocket sessions for up to 30 seconds,

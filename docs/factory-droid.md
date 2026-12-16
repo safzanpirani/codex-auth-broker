@@ -14,6 +14,12 @@ provider: openai
 The proxy implements `/v1/responses`, which is the path Factory uses for the
 OpenAI custom-provider flow.
 
+Droid requires a nonempty custom model key even when a private broker has
+client authentication disabled. If the model references an environment
+variable, the ACP launcher must supply it. A desktop launch may not inherit
+the interactive shell's environment. Use the example value only on a keyless
+broker. If the broker requires authentication, supply its actual client key.
+
 Factory Droid and newer OpenAI SDKs can send fields that older models on the
 ChatGPT Codex backend do not accept directly. The proxy strips
 `prompt_cache_retention` for every model and strips `prompt_cache_options` for
@@ -62,7 +68,10 @@ http://127.0.0.1:8317/dashboard
 
 The request table shows `cached_tokens` and `total_tokens` when the upstream
 final response includes usage. This works for non-streaming calls and for
-normal streaming calls whose SSE stream reaches `response.completed`.
+normal streaming calls whose SSE stream reaches `response.completed`. Droid
+1.34.0 can report context size over ACP without reporting per-prompt usage.
+Missing counters in the client do not establish a cache miss. Check the
+corresponding broker request.
 
 ## Live Codex Usage
 
