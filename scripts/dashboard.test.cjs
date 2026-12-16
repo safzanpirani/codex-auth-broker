@@ -58,6 +58,25 @@ test('every embedded dashboard script parses', () => {
   for (const script of scripts) new vm.Script(script);
 });
 
+test('cache diagnostics distinguish deltas and full resends without inventing old history', async () => {
+  const ui = dashboard();
+  const cache = { prefix: '128fc63ebfaa7dc1b41c8c9a', first_image_item: 5, images: 6, chained: false, reset: true };
+  const rows = ui.element('requestRows');
+  ui.requests.find(r => r.url.includes('/requests')).respond({ requests: [
+    { id: 3, status: 200, cache, cached_tokens: 80, input_tokens: 100 },
+    { id: 2, status: 200, cache: { chained: true, images: 1 } },
+    { id: 1, status: 200 },
+  ] });
+  await settled();
+  assert.match(rows.innerHTML, /reset · 6 img/);
+  assert.match(rows.innerHTML, /80% cached/);
+  assert.match(rows.innerHTML, /delta · 1 img/);
+  assert.doesNotMatch(rows.innerHTML, /full · 0 img/);
+  rows.handlers.click({ target: { closest: () => ({ dataset: { id: '3' } }) } });
+  assert.ok(rows.innerHTML.includes(cache.prefix));
+  assert.match(rows.innerHTML, /first_image_item/);
+});
+
 test('a stale pricing response cannot replace the selected mode', async () => {
   const ui = dashboard();
   const original = ui.requests.find(request => request.url.includes('/costs'));

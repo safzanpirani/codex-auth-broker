@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"net"
 	"net/http"
 	"strconv"
@@ -45,6 +46,7 @@ type requestLogEntry struct {
 	PromptCacheRetention    string            `json:"prompt_cache_retention,omitempty"`
 	InputCount              int               `json:"input_count,omitempty"`
 	ToolCount               int               `json:"tool_count,omitempty"`
+	Cache                   *cacheDiagnostics `json:"cache,omitempty"`
 	InputTokens             *int64            `json:"input_tokens,omitempty"`
 	OutputTokens            *int64            `json:"output_tokens,omitempty"`
 	CachedTokens            *int64            `json:"cached_tokens,omitempty"`
@@ -281,6 +283,9 @@ func (l *pendingRequestLog) markRequest(body map[string]any, info requestInfo, r
 		l.Entry.User = user
 	}
 	if requestID := requestID(r, body); requestID != "" {
+		if requestID == info.PromptCacheKey {
+			requestID = l.Entry.PromptCacheKey
+		}
 		l.Entry.RequestID = requestID
 	}
 	if input, ok := body["input"].([]any); ok {
@@ -289,6 +294,7 @@ func (l *pendingRequestLog) markRequest(body map[string]any, info requestInfo, r
 	if tools, ok := body["tools"].([]any); ok {
 		l.Entry.ToolCount = len(tools)
 	}
+	l.Entry.Cache = measureCache(body, l.Entry.PromptCacheKey)
 }
 
 func (l *pendingRequestLog) markImageRequest(model string, stream bool, inputCount int) {
@@ -414,7 +420,6 @@ func sanitizeRequestLogEntry(entry requestLogEntry) requestLogEntry {
 	entry.Client = clean(entry.Client, 128)
 	entry.ClientName = clean(entry.ClientName, 128)
 	entry.User = clean(entry.User, maxBrokerUserLen)
-	entry.RequestID = clean(entry.RequestID, 256)
 	entry.Model = clean(entry.Model, 256)
 	entry.NormalizedModel = clean(entry.NormalizedModel, 256)
 	entry.ReasoningEffort = clean(entry.ReasoningEffort, 64)
@@ -424,8 +429,23 @@ func sanitizeRequestLogEntry(entry requestLogEntry) requestLogEntry {
 	if entry.PromptCacheKey != "" && !isRequestLogFingerprint(entry.PromptCacheKey) {
 		entry.PromptCacheKey = "sha256:" + secretFingerprint(entry.PromptCacheKey)
 	}
+	// Older logs also copied the cache key into the request ID fallback.
+	if entry.RequestID != "" && entry.PromptCacheKey != "" && entry.RequestID != entry.PromptCacheKey &&
+		"sha256:"+secretFingerprint(entry.RequestID) == entry.PromptCacheKey {
+		entry.RequestID = entry.PromptCacheKey
+	}
+	entry.RequestID = clean(entry.RequestID, 256)
 	entry.PromptCacheKey = clean(entry.PromptCacheKey, 64)
 	entry.PromptCacheRetention = clean(entry.PromptCacheRetention, 64)
+	if entry.Cache != nil {
+		d := *entry.Cache
+		if len(d.Prefix) != 24 {
+			d.Prefix = ""
+		} else if _, err := hex.DecodeString(d.Prefix); err != nil {
+			d.Prefix = ""
+		}
+		entry.Cache = &d
+	}
 	return entry
 }
 

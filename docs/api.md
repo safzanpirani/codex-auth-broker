@@ -98,6 +98,7 @@ Example entry:
   "prompt_cache_retention_set": false,
   "input_count": 1,
   "tool_count": 4,
+  "cache": {"images": 0, "chained": false, "prefix": "128fc63ebfaa7dc1b41c8c9a"},
   "input_tokens": 26000,
   "output_tokens": 400,
   "cached_tokens": 23000,
@@ -109,6 +110,10 @@ The request log stores a short SHA-256 fingerprint instead of the raw prompt
 cache key. It deliberately does not store prompt text, completion text,
 request bodies, access tokens, refresh tokens, or bearer keys. Set
 `--request-log-limit 0` to disable it.
+
+Expand a request to see `cache`. `images` counts image blocks in this request only. `first_image_item` is the one-based input position of the first image when present. `chained` means the client supplied a previous response ID. `reset` marks a full request after a completed turn with the same nonempty cache key on the same WebSocket. It does not imply a cache miss. Reconnects start a new observation window.
+
+`prefix` fingerprints the cache key, model, instructions, tools, reasoning, tool choice and text options. Compare it within one broker process. It excludes the input array so that sending a delta does not change it. A matching value cannot rule out an edit to earlier messages. The broker uses a truncated HMAC with a random key it discards on exit.
 
 `upstream_headers` holds a filtered copy of the Codex backend's response
 headers. Only an allowlist survives: request IDs, the model identifier,

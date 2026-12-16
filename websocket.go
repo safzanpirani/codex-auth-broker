@@ -308,11 +308,12 @@ func readWebSocketMessage(ctx context.Context, conn *websocket.Conn) (websocket.
 }
 
 type webSocketTurnTracker struct {
-	mu      sync.Mutex
-	proxy   *responsesProxy
-	request *http.Request
-	account *account
-	pending *pendingRequestLog
+	mu           sync.Mutex
+	proxy        *responsesProxy
+	request      *http.Request
+	account      *account
+	pending      *pendingRequestLog
+	completedKey string
 }
 
 func (t *webSocketTurnTracker) begin(body map[string]any, info requestInfo) {
@@ -325,6 +326,9 @@ func (t *webSocketTurnTracker) begin(body map[string]any, info requestInfo) {
 	t.pending = t.proxy.beginRequestLog(t.request)
 	t.pending.markRequest(body, info, t.request)
 	if t.pending != nil {
+		entry := &t.pending.Entry
+		entry.Cache.Reset = !entry.Cache.Chained && t.completedKey != "" && t.completedKey == entry.PromptCacheKey
+		t.completedKey = ""
 		t.pending.Entry.Method = "WS"
 		t.pending.Entry.Status = http.StatusOK
 		t.pending.Entry.UpstreamStatus = http.StatusSwitchingProtocols
@@ -353,9 +357,14 @@ func (t *webSocketTurnTracker) observeServerEvent(payload []byte) bool {
 	if t.pending == nil {
 		return rateLimited
 	}
-	if response, ok := event["response"].(map[string]any); ok {
+	response, _ := event["response"].(map[string]any)
+	if response != nil {
 		t.pending.markUsage(extractTokenUsage(response))
 		recordAppliedServiceTier(t.pending, t.pending.Entry.ServiceTier, extractServiceTier(response))
+	}
+	status := stringField(response, "status")
+	if (kind == "response.completed" || kind == "response.done") && (status == "" || status == "completed") {
+		t.completedKey = t.pending.Entry.PromptCacheKey
 	}
 	if kind == "response.failed" || kind == "error" {
 		status := http.StatusBadGateway

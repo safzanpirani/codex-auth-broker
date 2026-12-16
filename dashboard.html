@@ -174,7 +174,7 @@
     .loading{padding:10px 0;color:var(--ov0);font-size:.74rem;display:flex;align-items:center;gap:8px;font-family:var(--font-label);}
     .loading::before{content:"";display:inline-block;width:8px;height:8px;background:var(--ov0);animation:pulse 1.2s ease-in-out infinite;}
     .error-text{color:var(--red);font-family:var(--font-label);font-size:.68rem;}
-    .cache-cell{display:flex;align-items:center;gap:6px;}
+    .cache-cell{display:flex;flex-wrap:wrap;align-items:center;gap:3px;}
     .cache-pct{font-family:var(--font-data);font-size:.62rem;padding:1px 6px;background:var(--crust);color:var(--green);border:1px solid var(--s1);}
     .cache-pct.cold{color:var(--ov0);background:var(--crust);border-color:var(--s0);}
 
@@ -793,6 +793,7 @@
         const meta = {};
         ["id", "started_at", "method", "path", "status", "upstream_status", "upstream_headers", "model", "normalized_model",
          "reasoning_effort", "service_tier", "applied_service_tier", "stream", "duration_ms", "input_count", "tool_count",
+         "cache",
          "prompt_cache_key_set", "prompt_cache_key", "prompt_cache_retention_set", "prompt_cache_retention", "cache_write_tokens", "request_id", "client", "client_name", "user", "error"
         ].forEach((key) => { if (req[key] !== undefined && req[key] !== "" && req[key] !== null) meta[key] = req[key]; });
         lines.push("<pre>" + escapeHTML(JSON.stringify(meta, null, 2)) + "</pre>");
@@ -814,9 +815,12 @@
         const writeFlag = cacheWrite
           ? '<span class="badge cache" title="prompt tokens written to the upstream model cache">' + fmtTokens(cacheWrite) + ' written</span>'
           : '';
-        const flag = keyFlag + ttlFlag + writeFlag;
-        if (cached == null && !req.prompt_cache_key_set && !req.prompt_cache_retention_set) return '<span class="muted">—</span>';
-        if (cached == null || cached === 0) {
+        const diag = req.cache;
+        const trace = diag ? '<span class="badge cache" title="Images sent on this request. Reset means full input after a completed turn on the same socket and key.">' +
+          (diag.chained ? 'delta' : diag.reset ? 'reset' : 'full') + ' · ' + Number(diag.images) + ' img</span>' : '';
+        const flag = keyFlag + ttlFlag + writeFlag + trace;
+        if (cached == null) return flag ? '<div class="cache-cell">' + flag + '</div>' : '<span class="muted">—</span>';
+        if (cached === 0) {
           return '<div class="cache-cell">' + flag + '<span class="cache-pct cold">0% cached</span></div>';
         }
         let label;
